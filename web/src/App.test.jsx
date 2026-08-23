@@ -983,6 +983,41 @@ describe("Mine Mail MVP", () => {
     );
   });
 
+  it("reports an up-to-date check through the shared success toast", async () => {
+    const appUpdateClient = {
+      isSupported: true,
+      bundledVersion: "1.4.3",
+      getCurrentVersion: vi.fn().mockResolvedValue("1.4.3"),
+      checkForUpdate: vi.fn().mockResolvedValue({
+        status: "up-to-date",
+        currentVersion: "1.4.3",
+      }),
+      installUpdate: vi.fn(),
+    };
+    const user = userEvent.setup();
+    render(<App appUpdateClient={appUpdateClient} />);
+
+    await screen.findAllByText("欢迎来到 Mine Mail");
+    await user.click(screen.getByRole("button", { name: "设置" }));
+    await user.click(
+      await screen.findByRole("button", { name: "关于 Mine Mail" }),
+    );
+    await user.click(screen.getByRole("button", { name: "检查更新" }));
+
+    const toastMessage = await screen.findByText("已是最新版本。");
+    const toast = toastMessage.closest(".toast");
+    expect(toast).toBeTruthy();
+    expect(toast.textContent).toContain("已是最新版本。");
+    expect(toast.dataset.tone).toBe("success");
+    expect(
+      screen.getByRole("link", { name: "Tantless/mine-mail" }),
+    ).toBeTruthy();
+    expect(screen.getByText(/GitHub Issues 中提出/)).toBeTruthy();
+    expect(
+      document.querySelector(".settings-version-note")?.textContent,
+    ).not.toContain("已是最新版本。");
+  });
+
   it("propagates a saved account remark to visible account provenance", async () => {
     const setAccountRemark = vi
       .spyOn(mailApi, "setAccountRemark")

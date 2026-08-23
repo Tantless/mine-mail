@@ -973,8 +973,13 @@ existing visual system normally changes this document rather than `DESIGN.md`.
 
 - Update checks are user-initiated. Mine Mail never silently downloads or
   installs an update.
-- An available signed update shows bounded version metadata and notes, then
-  requires **下载并安装**.
+- An available signed update shows bounded version metadata and only the final
+  GitHub Release **本次更新** section, then requires **下载并安装**. Platform
+  downloads and system requirements remain on the GitHub Release page and never
+  replace the in-app change notes.
+- A user-initiated check that finds the installed version current reports
+  **已是最新版本。** through the shared lower-right success notice. It never
+  replaces About's persistent repository and feedback copy.
 - After confirmation, dismissing the dialog or leaving Settings minimizes
   progress without cancelling the download. Only the explicit stop control
   cancels before installation begins.

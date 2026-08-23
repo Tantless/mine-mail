@@ -350,6 +350,8 @@ export function SettingsPanel({
   const ownedAppUpdateController = useAppUpdate(updateClient, {
     enabled: !appUpdateController,
   });
+  const activeAppUpdateController =
+    appUpdateController || ownedAppUpdateController;
   const {
     appVersion,
     availableUpdate,
@@ -363,7 +365,8 @@ export function SettingsPanel({
     minimizeDialog: minimizeUpdateDialogController,
     progress: updateProgress,
     status: updateStatus,
-  } = appUpdateController || ownedAppUpdateController;
+    updateClient: activeUpdateClient,
+  } = activeAppUpdateController;
   const addAccountRequested =
     typeof focusTarget === "string" && focusTarget.startsWith("account-form");
   const repairAccountRequested =
@@ -1691,7 +1694,7 @@ export function SettingsPanel({
                   className="secondary-button"
                   onClick={() => void checkForUpdate()}
                   disabled={
-                    !updateClient.isSupported ||
+                    !activeUpdateClient.isSupported ||
                     ["checking", "installing", "cancelling"].includes(
                       updateStatus,
                     )
@@ -1713,7 +1716,7 @@ export function SettingsPanel({
                 aria-live={updateStatus === "error" ? "assertive" : "polite"}
                 aria-atomic="true"
               >
-                {updateMessage || (
+                {(updateStatus === "up-to-date" ? null : updateMessage) || (
                   <>
                     项目在{" "}
                     <a
@@ -1727,7 +1730,7 @@ export function SettingsPanel({
                       Tantless/mine-mail
                     </a>
                     {" "}上开源，如有问题与反馈，可以在 GitHub Issues 中提出。
-                    {!updateClient.isSupported
+                    {!activeUpdateClient.isSupported
                       ? " 浏览器预览不执行更新，请使用 Mine Mail 桌面应用。"
                       : null}
                   </>

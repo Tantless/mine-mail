@@ -4,12 +4,25 @@ import test from "node:test";
 
 import { configureWindowsUpdater } from "./configure-windows-updater.mjs";
 import { normalizeUpdaterManifest } from "./normalize-updater-manifest.mjs";
+import { extractUpdaterNotes } from "./sync-updater-notes.mjs";
 import { validateReleaseAssets } from "./validate-release-assets.mjs";
 
 const tag = "v1.2.3";
 const version = tag.slice(1);
 const keyId = "0123456789abcdef";
 const repository = "example/mine-mail";
+const releaseNotes = `## 本次更新
+
+- 修复应用内更新说明。
+
+## 下载与系统要求
+
+- Windows 11 x64
+
+## 应用内更新
+
+在设置中检查更新。
+`;
 
 function minisignEnvelope() {
   const payload = Buffer.alloc(10);
@@ -53,7 +66,7 @@ function releaseFixture({ draft = false } = {}) {
     ]),
   );
   return {
-    manifest: { version, platforms },
+    manifest: { version, notes: extractUpdaterNotes(releaseNotes), platforms },
     releaseAssets,
     repository,
     tauriConfig: {
@@ -67,6 +80,38 @@ test("accepts the supported release asset and updater matrix", () => {
   assert.equal(
     validateReleaseAssets(releaseFixture()),
     `Validated the ${tag} release asset and updater matrix.`,
+  );
+});
+
+test("requires final updater notes to match the curated release section", () => {
+  const fixture = releaseFixture();
+  assert.equal(
+    validateReleaseAssets({ ...fixture, releaseNotes }),
+    `Validated the ${tag} release asset and updater matrix.`,
+  );
+
+  fixture.manifest.notes = "## 下载与系统要求\n\n- Windows 11 x64";
+  assert.throws(
+    () => validateReleaseAssets({ ...fixture, releaseNotes }),
+    /must not contain download or application-update instructions/,
+  );
+});
+
+test("rejects updater notes that differ from the curated release section", () => {
+  const fixture = releaseFixture();
+  fixture.manifest.notes = "## 本次更新\n\n- 另一段更新说明。";
+  assert.throws(
+    () => validateReleaseAssets({ ...fixture, releaseNotes }),
+    /do not match the GitHub Release/,
+  );
+});
+
+test("rejects missing final updater notes", () => {
+  const fixture = releaseFixture();
+  delete fixture.manifest.notes;
+  assert.throws(
+    () => validateReleaseAssets({ ...fixture, releaseNotes }),
+    /do not match the GitHub Release/,
   );
 });
 
@@ -219,6 +264,26 @@ test("release publishing normalizes and uploads updater manifests", () => {
       /gh release upload[\s\S]*latest\.json[\s\S]*--clobber/,
     );
   }
+
+  const recoveryWorkflow = fs.readFileSync(
+    new URL("../workflows/publish-existing-release.yml", import.meta.url),
+    "utf8",
+  );
+  assert.match(recoveryWorkflow, /sync-updater-notes\.mjs/);
+  assert.match(
+    recoveryWorkflow,
+    /validate-release-assets\.mjs[\s\S]*release-notes\.md/,
+  );
+});
+
+test("tag builds keep the release draft until curated updater notes are ready", () => {
+  const workflow = fs.readFileSync(
+    new URL("../workflows/release.yml", import.meta.url),
+    "utf8",
+  );
+
+  assert.match(workflow, /must remain a draft until curated updater notes/);
+  assert.doesNotMatch(workflow, /gh release edit[\s\S]*--draft=false/);
 });
 
 test("Windows release publishes distinctly named installer and updater packages", () => {
@@ -257,7 +322,14 @@ test("release skill writes and verifies platform-specific GitHub Release notes",
   assert.match(skill, /Mine-Mail_X\.Y\.Z_windows-x64-updater\.exe/);
   assert.match(skill, /Windows 11 x64（AMD\/Intel 64 位，推荐首次安装）/);
   assert.match(skill, /gh release edit vX\.Y\.Z/);
-  assert.match(skill, /Read the Release body back/);
+  assert.match(skill, /Read the draft Release body back/);
+  assert.match(skill, /sync-updater-notes\.mjs/);
+  assert.match(skill, /latest\.json\.notes/);
+  assert.match(skill, /--draft=false/);
+  assert.ok(
+    skill.indexOf("sync-updater-notes.mjs") < skill.indexOf("--draft=false"),
+    "the updater notes must be synchronized before publication",
+  );
 });
 
 test("rejects an installer outside the supported release matrix", () => {

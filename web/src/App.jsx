@@ -831,8 +831,8 @@ function upsertDraft(items, draft) {
   return [draft, ...items.filter((item) => item.id !== draft.id)];
 }
 
-export function App() {
-  const appUpdate = useAppUpdate();
+export function App({ appUpdateClient } = {}) {
+  const appUpdate = useAppUpdate(appUpdateClient);
   const [appearance, setAppearance] = useState(getInitialAppearance);
   const [activeFolder, setActiveFolder] = useState("inbox");
   const [messages, setMessages] = useState([]);
@@ -1185,6 +1185,11 @@ export function App() {
     },
     [],
   );
+
+  useEffect(() => {
+    if (appUpdate.status !== "up-to-date" || !appUpdate.message) return;
+    showToast(appUpdate.message, "success");
+  }, [appUpdate.message, appUpdate.status, showToast]);
 
   const publishManualSyncFeedback = useCallback(
     (feedback, dismissAfterCompletion = false) => {

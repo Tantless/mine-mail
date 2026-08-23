@@ -430,7 +430,19 @@ jobs:
             "$remote_manifest_dir/latest.json" \
             "$manifest_dir/public-release-assets.json"
 
-      - name: Publish GitHub Release
+      - name: Keep GitHub Release ready for final notes
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false
+        shell: bash
+        run: |
+          is_draft="$(
+            gh release view "$GITHUB_REF_NAME" \
+              --repo "$GITHUB_REPOSITORY" \
+              --json isDraft \
+              --jq ".isDraft"
+          )"
+          if [[ "$is_draft" != "true" ]]; then
+            echo "::error::Release $GITHUB_REF_NAME must remain a draft until curated updater notes are synchronized."
+            exit 1
+          fi
+          echo "Release $GITHUB_REF_NAME assets are ready; final notes synchronization and publication remain pending."

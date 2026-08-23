@@ -79,19 +79,28 @@ jobs:
             --repo "$GITHUB_REPOSITORY" \
             --pattern latest.json \
             --dir "$manifest_dir"
+          gh release view "$RELEASE_TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --json body \
+            --jq ".body" \
+            > "$manifest_dir/release-notes.md"
           node .github/scripts/configure-windows-updater.mjs \
             "$manifest_dir/latest.json" \
             "$manifest_dir/release-assets.json"
           node .github/scripts/normalize-updater-manifest.mjs \
             "$manifest_dir/latest.json" \
             "$manifest_dir/release-assets.json"
+          node .github/scripts/sync-updater-notes.mjs \
+            "$manifest_dir/latest.json" \
+            "$manifest_dir/release-notes.md"
           jq --arg generated "$generated_updater" \
             '[.[] | select(.name != $generated)]' \
             "$manifest_dir/release-assets.json" \
             > "$manifest_dir/public-release-assets.json"
           node .github/scripts/validate-release-assets.mjs \
             "$manifest_dir/latest.json" \
-            "$manifest_dir/public-release-assets.json"
+            "$manifest_dir/public-release-assets.json" \
+            "$manifest_dir/release-notes.md"
           gh release upload "$RELEASE_TAG" \
             "$manifest_dir/latest.json" \
             --repo "$GITHUB_REPOSITORY" \
@@ -103,7 +112,8 @@ jobs:
           cmp "$manifest_dir/latest.json" "$remote_manifest_dir/latest.json"
           node .github/scripts/validate-release-assets.mjs \
             "$remote_manifest_dir/latest.json" \
-            "$manifest_dir/public-release-assets.json"
+            "$manifest_dir/public-release-assets.json" \
+            "$manifest_dir/release-notes.md"
           if jq -e --arg name "$generated_updater" \
             'any(.[]; .name == $name)' \
             "$manifest_dir/release-assets.json" >/dev/null; then
@@ -116,7 +126,8 @@ jobs:
             | jq -s "add" > "$manifest_dir/public-release-assets.json"
           node .github/scripts/validate-release-assets.mjs \
             "$remote_manifest_dir/latest.json" \
-            "$manifest_dir/public-release-assets.json"
+            "$manifest_dir/public-release-assets.json" \
+            "$manifest_dir/release-notes.md"
 
       - name: Publish GitHub Release
         env:

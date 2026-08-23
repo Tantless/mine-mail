@@ -97,8 +97,8 @@ node .agents/skills/release-mine-mail/scripts/set-version.mjs vX.Y.Z --check
 
 3. Replace `X.Y.Z` with the exact target version. Do not claim unsupported
    systems, signing, notarization, or fixes that were not verified.
-4. Keep this temporary notes file until the published GitHub Release body has
-   been updated and read back successfully.
+4. Keep this temporary notes file until the GitHub Release body and updater
+   manifest have both been updated, read back, and verified successfully.
 
 ### 4. Verify the exact release tree
 
@@ -150,29 +150,44 @@ git push --atomic origin main refs/tags/vX.Y.Z
 If the push fails, keep the local release commit and tag intact, do not force or
 rewrite anything, and report the exact remote error.
 
-### 7. Verify artifacts, publish notes, and report
+### 7. Finalize notes, verify artifacts, and publish
 
 1. Confirm `git status -sb` is clean and tracks `origin/main`.
 2. Use `git ls-remote` to confirm remote `main`, the annotated tag object, and
    the peeled tag commit. Require remote `main` and the peeled tag to equal the
    local release commit.
-3. Observe the tag-triggered Release workflow. Do not claim publication until it
-   succeeds and the GitHub Release is public.
-4. Inspect the public asset names. Require both distinctly named Windows files,
-   every documented macOS/Linux file, and `latest.json`. Read `latest.json` and
-   require both Windows platform entries to reference
-   `Mine-Mail_X.Y.Z_windows-x64-updater.exe`, never the branded installer.
-5. After CI can no longer overwrite the body, update the GitHub Release with the
-   temporary notes file, for example:
+3. Observe the tag-triggered Release workflow. Require it to succeed and leave
+   the GitHub Release as a draft; do not publish or claim publication yet.
+4. Inspect the draft asset names. Require both distinctly named Windows files,
+   every documented macOS/Linux file, and `latest.json`.
+5. After CI can no longer overwrite the body or assets, update the draft GitHub
+   Release with the temporary notes file, for example:
 
 ```text
 gh release edit vX.Y.Z --repo Tantless/mine-mail --notes-file <temporary-notes-file>
 ```
 
-6. Read the Release body back and require the exact installer and updater names,
-   the Windows recommendation, all supported-system labels, and the curated
-   change summary. Remove the temporary file after successful verification.
-7. Report the version, commit hash and subject, branch/tag push result, checks,
-   clean status, workflow result, verified asset matrix, updater target, and
-   Release-notes result. Treat missing artifacts, an incorrect updater URL, or
-   an unwritten/unverified Release body as an incomplete release.
+6. Read the draft Release body back into a UTF-8 temporary file and require the
+   exact installer and updater names, the Windows recommendation, all
+   supported-system labels, and the curated change summary.
+7. Download `latest.json` and the draft asset list into a temporary directory.
+   Run `.github/scripts/sync-updater-notes.mjs` with the manifest and the
+   read-back Release body, then run `.github/scripts/validate-release-assets.mjs`
+   with the synchronized manifest, asset list, and Release body. Require
+   `latest.json.notes` to equal only the unique `## 本次更新` section and require
+   both Windows platform entries to reference
+   `Mine-Mail_X.Y.Z_windows-x64-updater.exe`, never the branded installer.
+8. Upload the synchronized `latest.json` with `gh release upload --clobber`,
+   download it again into a separate temporary directory, compare it byte for
+   byte with the local synchronized manifest, and rerun the same asset and notes
+   validation against the downloaded file.
+9. Only after every body, asset, updater URL, signature, and notes check passes,
+   publish with `gh release edit vX.Y.Z --repo Tantless/mine-mail --draft=false`.
+   Read back the public state, body, assets, and `latest.json`; require the same
+   checks to pass before removing the temporary notes file. If any step fails,
+   keep the Release as a draft and report it as incomplete.
+10. Report the version, commit hash and subject, branch/tag push result, checks,
+    clean status, workflow result, verified asset matrix, updater target,
+    updater-notes result, and final publication state. Treat missing artifacts,
+    an incorrect updater URL, mismatched updater notes, an unwritten/unverified
+    Release body, or a still-draft Release as incomplete.

@@ -935,7 +935,8 @@ describe("SettingsPanel account flow", () => {
         status: "available",
         currentVersion: "0.1.2",
         version: "0.1.3",
-        notes: "修复同步问题并改进更新体验。",
+        notes:
+          "## 本次更新\n\n- 修复同步问题并改进更新体验。\n- 保留关于页面的常驻说明。",
         resource: { id: 1 },
       }),
       installUpdate,
@@ -953,6 +954,7 @@ describe("SettingsPanel account flow", () => {
     });
     expect(within(dialog).getByText(/当前为 v0.1.2/)).toBeTruthy();
     expect(within(dialog).getByText(/修复同步问题/)).toBeTruthy();
+    expect(within(dialog).queryByText(/windows-x64-installer/)).toBeNull();
     expect(installUpdate).not.toHaveBeenCalled();
     expect(dialog.getAttribute("aria-describedby")).toBe(
       "update-confirm-description",
@@ -999,6 +1001,35 @@ describe("SettingsPanel account flow", () => {
     expect(document.activeElement).toBe(
       screen.getByRole("button", { name: "关闭设置" }),
     );
+  });
+
+  it("keeps the About note in place when the installed version is current", async () => {
+    const updateClient = {
+      isSupported: true,
+      bundledVersion: "0.1.2",
+      getCurrentVersion: vi.fn().mockResolvedValue("0.1.2"),
+      checkForUpdate: vi.fn().mockResolvedValue({
+        status: "up-to-date",
+        currentVersion: "0.1.2",
+      }),
+      installUpdate: vi.fn(),
+    };
+    const user = userEvent.setup();
+    render(<SettingsPanel {...panelProps({ updateClient })} />);
+
+    await user.click(screen.getByRole("button", { name: "关于 Mine Mail" }));
+    const checkUpdate = screen.getByRole("button", { name: "检查更新" });
+    await user.click(checkUpdate);
+
+    await waitFor(() =>
+      expect(updateClient.checkForUpdate).toHaveBeenCalledOnce(),
+    );
+    expect(checkUpdate.disabled).toBe(false);
+    expect(screen.queryByText("已是最新版本。")).toBeNull();
+    expect(
+      screen.getByRole("link", { name: "Tantless/mine-mail" }),
+    ).toBeTruthy();
+    expect(screen.getByText(/GitHub Issues 中提出/)).toBeTruthy();
   });
 
   it("shows the classified reason when checking for updates fails", async () => {

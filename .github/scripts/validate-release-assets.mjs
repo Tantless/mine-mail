@@ -2,6 +2,7 @@ import fs from "node:fs";
 import { fileURLToPath } from "node:url";
 import { resolve } from "node:path";
 import { releaseAssetDownloadUrl } from "./normalize-updater-manifest.mjs";
+import { extractUpdaterNotes } from "./sync-updater-notes.mjs";
 
 function minisignKeyId(encodedEnvelope, label) {
   const envelope = Buffer.from(
@@ -32,6 +33,7 @@ function normalizedUrl(value) {
 
 export function validateReleaseAssets({
   manifest,
+  releaseNotes,
   releaseAssets,
   repository,
   tauriConfig,
@@ -116,6 +118,24 @@ export function validateReleaseAssets({
     );
   }
 
+  if (releaseNotes !== undefined) {
+    const expectedNotes = extractUpdaterNotes(releaseNotes);
+    if (
+      /^##[ \t]+(?:下载与系统要求|应用内更新)[ \t]*$/m.test(
+        manifest.notes ?? "",
+      )
+    ) {
+      throw new Error(
+        "latest.json notes must not contain download or application-update instructions.",
+      );
+    }
+    if (manifest.notes !== expectedNotes) {
+      throw new Error(
+        'latest.json notes do not match the GitHub Release "## 本次更新" section.',
+      );
+    }
+  }
+
   const embeddedKeyId = minisignKeyId(
     tauriConfig.plugins?.updater?.pubkey,
     "embedded updater public key",
@@ -161,22 +181,27 @@ export function validateReleaseAssets({
 const isMain =
   process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1]);
 if (isMain) {
-  const [manifestPath, releaseAssetsPath] = process.argv.slice(2);
+  const [manifestPath, releaseAssetsPath, releaseNotesPath] =
+    process.argv.slice(2);
   if (!manifestPath || !releaseAssetsPath) {
     throw new Error(
-      "Usage: node validate-release-assets.mjs <latest.json> <release-assets.json>",
+      "Usage: node validate-release-assets.mjs <latest.json> <release-assets.json> [release-notes.md]",
     );
   }
   const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
   const releaseAssets = JSON.parse(
     fs.readFileSync(releaseAssetsPath, "utf8"),
   );
+  const releaseNotes = releaseNotesPath
+    ? fs.readFileSync(releaseNotesPath, "utf8")
+    : undefined;
   const tauriConfig = JSON.parse(
     fs.readFileSync("web/src-tauri/tauri.conf.json", "utf8"),
   );
   console.log(
     validateReleaseAssets({
       manifest,
+      releaseNotes,
       releaseAssets,
       repository: process.env.GITHUB_REPOSITORY,
       tauriConfig,
