@@ -21,3 +21,4 @@ todo.txt
 # Reasonix 本地工具文件
 .reasonix/
 reasonix.toml
+.zcode/
