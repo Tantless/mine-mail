@@ -25,11 +25,12 @@ use mine_mail::{
     DraftAttachmentMutationOutcome, DraftDeleteKind, DraftDto as CoreDraftDto, DraftSaveKind,
     DraftSaveOutcome, ForwardContext, ForwardPreparationError, ForwardPreparationErrorKind,
     ForwardPreparationOutcome, ForwardQuotedRenderMode, ForwardWarning, InboxMessage, MailAddress,
-    MailBackend, MailboxRole, OutboxItem, OutboxRecipientGroups, OutboxStatus, PreparedForward,
-    ReplyContext, StationeryTheme, outbox_body_html, outbox_body_text, outbox_has_reply_headers,
-    outbox_message_id, outbox_preview, outbox_sent_at, outbox_subject, sanitize_compose_html,
+    MailBackend, MailboxRole, MessageTranslation, OutboxItem, OutboxRecipientGroups, OutboxStatus,
+    PreparedForward, ReplyContext, StationeryTheme, outbox_body_html, outbox_body_text,
+    outbox_has_reply_headers, outbox_message_id, outbox_preview, outbox_sent_at, outbox_subject,
+    sanitize_compose_html,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, RunEvent, State, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt as AutostartManagerExt};
 use tauri_plugin_dialog::DialogExt;
@@ -45,7 +46,8 @@ use ai::{
     AiProviderTestResultDto, AiRuntime, AiSessionDto, AiSessionListItemDto, AiTranslationRequest,
     AiTranslationResultDto, AiTurnEvent, AiTurnRequest, AiTurnResultDto, CheckAiConnectionRequest,
     ReorderAiProviderInstancesRequest, ResolveAiProposalRequest, ResolveAiProposalResultDto,
-    SaveAiConfigRequest, SaveAiProviderInstanceRequest, record_patch_outcome,
+    SaveAiConfigRequest, SaveAiProviderInstanceRequest, StoredMessageTranslationDto,
+    record_patch_outcome,
 };
 use contacts::{ContactDirectoryDto, ContactRuntime};
 use desktop::{
@@ -1470,12 +1472,60 @@ async fn refresh_ai_model_catalog(ai: State<'_, AiRuntime>) -> CommandResult<AiM
 #[tauri::command]
 async fn translate_mail_content(
     ai: State<'_, AiRuntime>,
+    backend: State<'_, BackendState>,
     request: AiTranslationRequest,
 ) -> CommandResult<AiTranslationResultDto> {
     diagnostics::command_async(
         "translate_mail_content",
         DiagnosticFields::default(),
-        async { ai.inner().clone().translate(request).await },
+        async {
+            let result = ai.inner().clone().translate(request.clone()).await?;
+            if let Some(translation) = stored_message_translation(&request, &result) {
+                if let Ok(local) = backend
+                    .local_for(&translation.account_id)
+                    .map_err(|error| mine_mail::MailError::Config(error))
+                {
+                    if let Err(error) = local.repository().save_message_translation(&translation)
+                    {
+                        diagnostics::limited_failure(
+                            "translation_persist_failed",
+                            "translate_mail_content",
+                            Some(&translation.account_id),
+                            diagnostics::mail_error_kind(&error),
+                        );
+                    }
+                }
+            }
+            Ok(result)
+        },
+    )
+    .await
+}
+
+#[tauri::command]
+async fn get_message_translation(
+    backend: State<'_, BackendState>,
+    request: GetMessageTranslationRequest,
+) -> CommandResult<Option<StoredMessageTranslationDto>> {
+    diagnostics::command_async(
+        "get_message_translation",
+        DiagnosticFields::default(),
+        async {
+            mailbox_api::validate_message_id(&request.message_id)?;
+            let local = backend
+                .local_for(&request.account_id)
+                .map_err(|error| mine_mail::MailError::Config(error))
+                .map_err(safe_mail_error)?;
+            let stored = local
+                .repository()
+                .get_message_translation(
+                    &request.account_id,
+                    &request.message_id,
+                    &request.source_fingerprint,
+                )
+                .map_err(safe_mail_error)?;
+            Ok(stored.map(stored_message_translation_dto))
+        },
     )
     .await
 }
@@ -3085,6 +3135,70 @@ fn safe_mail_error(error: mine_mail::MailError) -> String {
     }
 }
 
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct GetMessageTranslationRequest {
+    account_id: String,
+    message_id: String,
+    source_fingerprint: String,
+}
+
+/// Builds the persistence record when the translation request names a message
+/// and the outcome is complete. Partial translations are never stored so a
+/// degraded result cannot overwrite a previously cached complete one.
+fn stored_message_translation(
+    request: &AiTranslationRequest,
+    result: &AiTranslationResultDto,
+) -> Option<MessageTranslation> {
+    if result.translated_count != result.total_count {
+        return None;
+    }
+    let account_id = request.account_id.as_deref()?.trim();
+    let public_id = request.message_id.as_deref()?.trim();
+    let source_fingerprint = request.source_fingerprint.as_deref()?.trim();
+    if account_id.is_empty() || public_id.is_empty() || source_fingerprint.is_empty() {
+        return None;
+    }
+    let source_parts_json = serde_json::to_string(&request.parts).ok()?;
+    let translated_parts_json = serde_json::to_string(&result.parts).ok()?;
+    Some(MessageTranslation {
+        account_id: account_id.to_owned(),
+        public_id: public_id.to_owned(),
+        language: result.language.clone(),
+        source_fingerprint: source_fingerprint.to_owned(),
+        source_parts_json,
+        translated_parts_json,
+        translated_count: result.translated_count as i64,
+        total_count: result.total_count as i64,
+        translated_at_ms: now_unix_ms(),
+    })
+}
+
+fn stored_message_translation_dto(
+    stored: MessageTranslation,
+) -> StoredMessageTranslationDto {
+    let source_parts =
+        serde_json::from_str(&stored.source_parts_json).unwrap_or_default();
+    let translated_parts =
+        serde_json::from_str(&stored.translated_parts_json).unwrap_or_default();
+    StoredMessageTranslationDto {
+        language: stored.language,
+        source_fingerprint: stored.source_fingerprint,
+        source_parts,
+        translated_parts,
+        translated_count: stored.translated_count,
+        total_count: stored.total_count,
+        translated_at_ms: stored.translated_at_ms,
+    }
+}
+
+fn now_unix_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or(0)
+}
+
 fn initialize_state(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     diagnostics::install_panic_hook();
     diagnostics::cleanup_on_startup(app.handle());
@@ -3340,6 +3454,7 @@ pub fn run() {
             test_ai_provider_capabilities,
             refresh_ai_model_catalog,
             translate_mail_content,
+            get_message_translation,
             run_ai_turn,
             cancel_ai_turn,
             resolve_ai_proposal_group,

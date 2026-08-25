@@ -257,10 +257,46 @@ export function createReaderTranslationQueue(options = {}) {
     publish();
   };
 
+  const restoreCompleted = (
+    key,
+    sourceFingerprint,
+    {
+      language,
+      translatedParts,
+      translatedCount = 0,
+      totalCount = 0,
+      showTranslated = true,
+    } = {},
+  ) => {
+    const normalizedKey = String(key || "").trim();
+    const normalizedFingerprint = String(sourceFingerprint || "").trim();
+    if (!normalizedKey || !normalizedFingerprint) return false;
+    const current = entries.get(normalizedKey);
+    if (current && current.sourceFingerprint !== normalizedFingerprint) {
+      return false;
+    }
+    entries.set(normalizedKey, {
+      ...current,
+      jobId: current?.jobId ?? 0,
+      sourceFingerprint: normalizedFingerprint,
+      status: "completed",
+      language: String(language || "").trim() || current?.language || null,
+      requestedLanguage: null,
+      translatedParts: Array.isArray(translatedParts) ? translatedParts : current?.translatedParts || [],
+      showTranslated: Boolean(showTranslated),
+      error: null,
+      notice: null,
+      updatedAt: Date.now(),
+    });
+    publish();
+    return true;
+  };
+
   return {
     enqueue,
     getSnapshot,
     setShowTranslated,
+    restoreCompleted,
     subscribe(listener) {
       listeners.add(listener);
       return () => listeners.delete(listener);

@@ -85,6 +85,7 @@ const desktop = vi.hoisted(() => {
       listContactMessages: vi.fn(),
       setContactFavorite: vi.fn(),
       setContactRemark: vi.fn(),
+      getMessageTranslation: vi.fn().mockResolvedValue(null),
       onMailEvent: vi.fn(async (name, handler) => {
         listeners.set(name, handler);
         return () => listeners.delete(name);

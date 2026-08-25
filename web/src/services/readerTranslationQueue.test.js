@@ -145,4 +145,64 @@ describe("reader translation queue", () => {
     job.resolve({ parts: [{ id: "body", content: "English" }] });
     await flushPromises();
   });
+
+  it("restores a persisted translation as completed without running the task", () => {
+    const queue = createReaderTranslationQueue();
+    const run = vi.fn(() => Promise.resolve({ parts: [] }));
+
+    const restored = queue.restoreCompleted("message:9", "source:9", {
+      language: "zh-Hans",
+      translatedParts: [{ id: "message-subject", content: "你好" }],
+      translatedCount: 1,
+      totalCount: 1,
+      showTranslated: true,
+    });
+
+    expect(restored).toBe(true);
+    expect(run).not.toHaveBeenCalled();
+    expect(queue.getSnapshot("message:9", "source:9")).toMatchObject({
+      status: "completed",
+      language: "zh-Hans",
+      showTranslated: true,
+      translatedParts: [{ id: "message-subject", content: "你好" }],
+    });
+
+    // Enqueueing the same source with the same language must hit the restored
+    // cache instead of starting a new AI request.
+    expect(
+      queue.enqueue({
+        key: "message:9",
+        sourceFingerprint: "source:9",
+        language: "zh-Hans",
+        run,
+      }),
+    ).toBe(false);
+    expect(run).not.toHaveBeenCalled();
+
+    // A different fingerprint must not be served from the restored entry.
+    expect(queue.getSnapshot("message:9", "source:different")).toBeNull();
+  });
+
+  it("ignores restoring when the fingerprint is missing or mismatched", () => {
+    const queue = createReaderTranslationQueue();
+    expect(queue.restoreCompleted("", "source:1", { language: "ja" })).toBe(false);
+    expect(
+      queue.restoreCompleted("message:2", "", { language: "ja", translatedParts: [] }),
+    ).toBe(false);
+    expect(queue.getSnapshot("message:2", "source:2")).toBeNull();
+
+    queue.restoreCompleted("message:2", "source:2", {
+      language: "ja",
+      translatedParts: [{ id: "body", content: "一" }],
+    });
+    queue.restoreCompleted("message:2", "source:3", {
+      language: "fr",
+      translatedParts: [{ id: "body", content: "un" }],
+    });
+    expect(queue.getSnapshot("message:2", "source:2")).toMatchObject({
+      language: "ja",
+      translatedParts: [{ id: "body", content: "一" }],
+    });
+    expect(queue.getSnapshot("message:2", "source:3")).toBeNull();
+  });
 });

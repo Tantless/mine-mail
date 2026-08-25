@@ -953,7 +953,7 @@ export const mailApi = {
     };
   },
 
-  async translateMailContent(parts, languageId = null) {
+  async translateMailContent(parts, languageId = null, context = null) {
     const request = {
       languageId: typeof languageId === "string" && languageId.trim()
         ? languageId.trim()
@@ -966,6 +966,17 @@ export const mailApi = {
           }))
         : [],
     };
+    if (
+      context
+      && typeof context.accountId === "string" && context.accountId.trim()
+      && typeof context.messageId === "string" && context.messageId.trim()
+      && typeof context.sourceFingerprint === "string"
+      && context.sourceFingerprint.trim()
+    ) {
+      request.accountId = context.accountId.trim();
+      request.messageId = context.messageId.trim();
+      request.sourceFingerprint = context.sourceFingerprint.trim();
+    }
     const response = isTauri
       ? await desktopInvoke("translate_mail_content", { request })
       : await callDemo("translateMailContent", request);
@@ -985,6 +996,35 @@ export const mailApi = {
       result.totalCount = totalCount;
     }
     return result;
+  },
+
+  async getMessageTranslation(accountId, messageId, sourceFingerprint) {
+    if (isTauri) {
+      const response = await desktopInvoke("get_message_translation", {
+        request: { accountId, messageId, sourceFingerprint },
+      });
+      if (!response) return null;
+      return {
+        language: response.language,
+        sourceFingerprint: response.sourceFingerprint,
+        sourceParts: Array.isArray(response.sourceParts)
+          ? response.sourceParts.map((part) => ({
+              id: part.id,
+              content: part.content,
+            }))
+          : [],
+        translatedParts: Array.isArray(response.translatedParts)
+          ? response.translatedParts.map((part) => ({
+              id: part.id,
+              content: part.content,
+            }))
+          : [],
+        translatedCount: response.translatedCount,
+        totalCount: response.totalCount,
+        translatedAtMs: response.translatedAtMs,
+      };
+    }
+    return null;
   },
 
   async listAiSessions() {

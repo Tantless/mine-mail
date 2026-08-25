@@ -10,6 +10,8 @@ use std::{
     time::Duration,
 };
 
+pub use crate::database::MessageTranslation;
+
 use base64::{
     Engine as _,
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
@@ -31,8 +33,7 @@ use crate::{
     SyncBatchProgress, SyncReport,
     database::{
         DraftRecord, GmailSyncState, MailboxState, ManagedDraftAttachment, NewDraftAttachment,
-        PendingMessageAction, PreparedForwardInsert, Repository,
-        managed_attachment_integrity_error,
+        PendingMessageAction, PreparedForwardInsert, Repository, managed_attachment_integrity_error,
     },
     gmail_client::{GmailClient, GmailHistoryError},
     imap_client::{
@@ -7133,6 +7134,13 @@ impl MailBackend {
         )?;
         let _ = self.cleanup_managed_attachments();
         Ok(item)
+    }
+
+    /// Exposes the account-scoped repository so narrow Tauri commands can read
+    /// and write translation caches without handling IMAP or credentials. The
+    /// repository is the Rust-only owner of every message row.
+    pub fn repository(&self) -> &Repository {
+        &self.repository
     }
 
     /// Performs one explicitly user-approved duplicate-risk retry of the exact

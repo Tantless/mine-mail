@@ -380,6 +380,9 @@ async fn run_translation_case(
                     content: mail.body.clone(),
                 },
             ],
+            account_id: None,
+            message_id: None,
+            source_fingerprint: None,
         })
         .await
         .unwrap_or_else(|error| panic!("{case} failed: {error}"));

@@ -1017,14 +1017,14 @@ struct StoredSessionContext {
     compaction_percent: u64,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum AiTranslationFormat {
     Plain,
     Html,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct AiTranslationPartRequest {
     pub id: String,
@@ -1038,9 +1038,18 @@ pub(crate) struct AiTranslationRequest {
     #[serde(default)]
     pub language_id: Option<String>,
     pub parts: Vec<AiTranslationPartRequest>,
+    /// Optional message context used to persist the finished translation.
+    /// All three values are required together; when absent the translation is
+    /// returned without being stored.
+    #[serde(default)]
+    pub account_id: Option<String>,
+    #[serde(default)]
+    pub message_id: Option<String>,
+    #[serde(default)]
+    pub source_fingerprint: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AiTranslationPartDto {
     pub id: String,
@@ -1054,6 +1063,21 @@ pub(crate) struct AiTranslationResultDto {
     pub parts: Vec<AiTranslationPartDto>,
     pub translated_count: usize,
     pub total_count: usize,
+}
+
+/// A persisted translation returned by `get_message_translation`. The source
+/// parts are included so the frontend can re-verify the fingerprint if needed;
+/// they never carry credentials or full RFC822 bodies.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct StoredMessageTranslationDto {
+    pub language: String,
+    pub source_fingerprint: String,
+    pub source_parts: Vec<AiTranslationPartDto>,
+    pub translated_parts: Vec<AiTranslationPartDto>,
+    pub translated_count: i64,
+    pub total_count: i64,
+    pub translated_at_ms: i64,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -14540,12 +14564,18 @@ mod tests {
                 format: AiTranslationFormat::Plain,
                 content: "Hello".to_owned(),
             }],
+            account_id: None,
+            message_id: None,
+            source_fingerprint: None,
         };
         assert!(validate_translation_request(&valid).is_ok());
 
         let invalid = AiTranslationRequest {
             language_id: Some("unknown-language".to_owned()),
             parts: valid.parts.clone(),
+            account_id: None,
+            message_id: None,
+            source_fingerprint: None,
         };
         assert_eq!(
             validate_translation_request(&invalid),

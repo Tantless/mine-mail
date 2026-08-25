@@ -603,6 +603,8 @@ export function MessageView({
   onTranslateMessage,
   translationQueue,
   onLoadTranslationConfig,
+  onLoadStoredTranslation,
+  accountId = null,
   onAgentConfigurationRequired,
 }) {
   const recipientDetailsId = useId();
@@ -700,6 +702,51 @@ export function MessageView({
   }, [onLoadTranslationConfig, translationEligible, translationMessageKey]);
 
   useEffect(() => {
+    if (
+      !translationEligible
+      || typeof onLoadStoredTranslation !== "function"
+      || !accountId
+      || !translationMessageKey
+      || !translationSourceKey
+    ) {
+      return undefined;
+    }
+    let active = true;
+    Promise.resolve(
+      onLoadStoredTranslation(accountId, message.id, translationSourceKey),
+    )
+      .then((stored) => {
+        if (!active || !stored || !Array.isArray(stored.translatedParts)) return;
+        activeTranslationQueue.restoreCompleted(
+          translationMessageKey,
+          translationSourceKey,
+          {
+            language: stored.language,
+            translatedParts: stored.translatedParts,
+            translatedCount: stored.translatedCount,
+            totalCount: stored.totalCount,
+            showTranslated: true,
+          },
+        );
+      })
+      .catch(() => {
+        // A failed cache read must not block reading the message itself; the
+        // next manual translation request will simply re-translate.
+      });
+    return () => {
+      active = false;
+    };
+  }, [
+    translationEligible,
+    onLoadStoredTranslation,
+    accountId,
+    message?.id,
+    translationMessageKey,
+    translationSourceKey,
+    activeTranslationQueue,
+  ]);
+
+  useEffect(() => {
     if (recipientDetailsOpen) recipientRegionRef.current?.focus();
   }, [recipientDetailsOpen]);
 
@@ -777,6 +824,13 @@ export function MessageView({
           const result = await onTranslateMessage(
             translationRequestParts,
             requestedLanguage,
+            accountId && message?.id
+              ? {
+                  accountId,
+                  messageId: message.id,
+                  sourceFingerprint: translationSourceKey,
+                }
+              : null,
           );
           const resultParts = Array.isArray(result?.parts) ? result.parts : [];
           const returnedIds = new Set(resultParts.map((part) => part.id));

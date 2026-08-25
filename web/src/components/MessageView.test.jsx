@@ -200,6 +200,7 @@ describe("MessageView AI translation", () => {
         { id: "body-text", format: "plain", content: "完整正文" },
       ],
       "ja",
+      null,
     );
     expect(screen.getByText("日本語の件名")).toBeTruthy();
   });
@@ -242,6 +243,7 @@ describe("MessageView AI translation", () => {
         },
       ],
       "zh-Hans",
+      null,
     );
     expect(screen.getByText("问候")).toBeTruthy();
     expect(screen.getByText("你好，朋友")).toBeTruthy();
@@ -346,6 +348,7 @@ describe("MessageView AI translation", () => {
         { id: "body-text", format: "plain", content: "完整正文" },
       ],
       "ja",
+      null,
     );
 
     resolveJapanese({
@@ -455,6 +458,105 @@ describe("MessageView AI translation", () => {
     expect(screen.queryByRole("alert")).toBeNull();
     expect(screen.getByText("完整正文")).toBeTruthy();
     expect(screen.getByRole("button", { name: "AI 翻译" }).disabled).toBe(false);
+  });
+
+  it("includes the message context when translating with an account id", async () => {
+    const user = userEvent.setup();
+    const onTranslateMessage = vi.fn().mockResolvedValue({
+      language: "zh-Hans",
+      translatedCount: 2,
+      totalCount: 2,
+      parts: [
+        { id: "message-subject", content: "问候" },
+        { id: "body-text", content: "你好，朋友" },
+      ],
+    });
+    render(
+      <MessageView
+        message={messageFixture({ id: "context-message" })}
+        onClose={vi.fn()}
+        onTranslateMessage={onTranslateMessage}
+        accountId="account-test"
+      />,
+    );
+
+    await user.click(screen.getByRole("button", { name: "AI 翻译" }));
+    expect(await screen.findByText("你好，朋友")).toBeTruthy();
+    expect(onTranslateMessage).toHaveBeenCalledWith(
+      [
+        { id: "message-subject", format: "plain", content: "测试邮件" },
+        { id: "body-text", format: "plain", content: "完整正文" },
+      ],
+      "zh-Hans",
+      {
+        accountId: "account-test",
+        messageId: "context-message",
+        sourceFingerprint: translationSourceFingerprint([
+          { id: "message-subject", format: "plain", content: "测试邮件" },
+          { id: "body-text", format: "plain", content: "完整正文" },
+        ]),
+      },
+    );
+  });
+
+  it("automatically shows a persisted translation without calling the provider again", async () => {
+    const onLoadStoredTranslation = vi.fn().mockResolvedValue({
+      language: "zh-Hans",
+      translatedParts: [
+        { id: "message-subject", content: "持久化主题译文" },
+        { id: "body-text", content: "持久化正文译文" },
+      ],
+      translatedCount: 2,
+      totalCount: 2,
+    });
+    const onTranslateMessage = vi.fn();
+    const { container } = render(
+      <MessageView
+        message={messageFixture({ id: "restored-message" })}
+        onClose={vi.fn()}
+        onTranslateMessage={onTranslateMessage}
+        onLoadStoredTranslation={onLoadStoredTranslation}
+        accountId="account-test"
+      />,
+    );
+
+    expect(await screen.findByText("持久化主题译文")).toBeTruthy();
+    expect(screen.getByText("持久化正文译文")).toBeTruthy();
+    expect(onTranslateMessage).not.toHaveBeenCalled();
+    expect(onLoadStoredTranslation).toHaveBeenCalledWith(
+      "account-test",
+      "restored-message",
+      translationSourceFingerprint([
+        { id: "message-subject", format: "plain", content: "测试邮件" },
+        { id: "body-text", format: "plain", content: "完整正文" },
+      ]),
+    );
+    expect(screen.getByRole("button", { name: "译文" }).getAttribute("aria-pressed"))
+      .toBe("true");
+
+    await userEvent.click(screen.getByRole("button", { name: "原文" }));
+    expect(screen.getByText("测试邮件")).toBeTruthy();
+    expect(screen.queryByText("持久化主题译文")).toBeNull();
+    expect(container.querySelector(".reader-translation-result-control")).toBeTruthy();
+  });
+
+  it("leaves the original visible when no stored translation matches", async () => {
+    const onLoadStoredTranslation = vi.fn().mockResolvedValue(null);
+    const onTranslateMessage = vi.fn();
+    render(
+      <MessageView
+        message={messageFixture({ id: "no-stored" })}
+        onClose={vi.fn()}
+        onTranslateMessage={onTranslateMessage}
+        onLoadStoredTranslation={onLoadStoredTranslation}
+        accountId="account-test"
+      />,
+    );
+
+    expect(await screen.findByText("测试邮件")).toBeTruthy();
+    expect(screen.getByText("完整正文")).toBeTruthy();
+    expect(onTranslateMessage).not.toHaveBeenCalled();
+    expect(screen.queryByRole("button", { name: "译文" })).toBeNull();
   });
 });
 
