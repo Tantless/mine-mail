@@ -2405,6 +2405,18 @@ impl Repository {
                 .expect("inserted message operation")
         };
         let receipt = message_mutation_receipt(&action);
+        // Archiving or un-archiving (Archive restore) converges the message
+        // onto a new internal row, which would later cascade-delete the
+        // cached translation bound to this row. Invalidate it in the same
+        // transaction so the queued intent and cache removal stay atomic.
+        if kind == MessageActionKind::Archive
+            || (kind == MessageActionKind::MoveToInbox && source_role == MailboxRole::Archive)
+        {
+            transaction.execute(
+                "DELETE FROM message_translations WHERE message_id = ?1",
+                params![message_id],
+            )?;
+        }
         transaction.commit()?;
         Ok(receipt)
     }
@@ -17246,6 +17258,191 @@ Body' AS BLOB)
             0,
             "deleting the message must cascade to its translation row"
         );
+    }
+
+    #[test]
+    fn archiving_removes_the_cached_translation_with_the_queued_action() {
+        let (_directory, repository, account) = setup();
+        initialize_mailbox(
+            &repository,
+            &account.account_id,
+            MailboxRole::Inbox,
+            "INBOX",
+            801,
+        );
+        initialize_mailbox(
+            &repository,
+            &account.account_id,
+            MailboxRole::Archive,
+            "Archive",
+            802,
+        );
+        let source_id = repository
+            .upsert_message(&message(&account.account_id, false))
+            .expect("source message");
+        let public_id = repository
+            .message_public_id_by_local_id(&account.account_id, source_id)
+            .expect("source public id");
+        let archived = translation_fixture(&account.account_id, &public_id, "en");
+        repository
+            .save_message_translation(&archived)
+            .expect("save translation");
+        let other_id = repository
+            .upsert_message(&message_with_identity(
+                &account.account_id,
+                "INBOX",
+                902,
+                "2026-01-01T00:00:00Z",
+                "other",
+            ))
+            .expect("other message");
+        let other_public_id = repository
+            .message_public_id_by_local_id(&account.account_id, other_id)
+            .expect("other public id");
+        let other = translation_fixture(&account.account_id, &other_public_id, "ja");
+        repository
+            .save_message_translation(&other)
+            .expect("save other translation");
+
+        repository
+            .queue_message_action_for_account(
+                &account.account_id,
+                source_id,
+                MailboxRole::Inbox,
+                MessageActionKind::Archive,
+                Some(MailboxRole::Archive),
+            )
+            .expect("queue archive action");
+
+        assert!(
+            repository
+                .get_message_translation(
+                    &account.account_id,
+                    &public_id,
+                    &archived.source_fingerprint,
+                )
+                .expect("read archived translation")
+                .is_none(),
+            "archiving must remove the moved message's cached translation"
+        );
+        let kept = repository
+            .get_message_translation(
+                &account.account_id,
+                &other_public_id,
+                &other.source_fingerprint,
+            )
+            .expect("read other translation")
+            .expect("other translation remains");
+        assert_eq!(kept.language, "ja");
+        assert_eq!(
+            repository
+                .get_message_by_public_id(&account.account_id, &public_id)
+                .expect("message remains")
+                .id,
+            source_id
+        );
+    }
+
+    #[test]
+    fn unarchiving_removes_the_cached_translation_with_the_queued_action() {
+        let (_directory, repository, account) = setup();
+        initialize_mailbox(
+            &repository,
+            &account.account_id,
+            MailboxRole::Inbox,
+            "INBOX",
+            801,
+        );
+        initialize_mailbox(
+            &repository,
+            &account.account_id,
+            MailboxRole::Archive,
+            "Archive",
+            802,
+        );
+        let mut archived = message(&account.account_id, false);
+        archived.mailbox = "Archive".to_owned();
+        let source_id = repository
+            .upsert_message(&archived)
+            .expect("archived message");
+        let public_id = repository
+            .message_public_id_by_local_id(&account.account_id, source_id)
+            .expect("archived public id");
+        let translation = translation_fixture(&account.account_id, &public_id, "en");
+        repository
+            .save_message_translation(&translation)
+            .expect("save translation");
+
+        repository
+            .queue_message_action_for_account(
+                &account.account_id,
+                source_id,
+                MailboxRole::Archive,
+                MessageActionKind::MoveToInbox,
+                Some(MailboxRole::Inbox),
+            )
+            .expect("queue unarchive action");
+
+        assert!(
+            repository
+                .get_message_translation(
+                    &account.account_id,
+                    &public_id,
+                    &translation.source_fingerprint,
+                )
+                .expect("read unarchived translation")
+                .is_none(),
+            "un-archiving must remove the moved message's cached translation"
+        );
+    }
+
+    #[test]
+    fn moving_to_trash_keeps_the_cached_translation() {
+        let (_directory, repository, account) = setup();
+        initialize_mailbox(
+            &repository,
+            &account.account_id,
+            MailboxRole::Inbox,
+            "INBOX",
+            801,
+        );
+        initialize_mailbox(
+            &repository,
+            &account.account_id,
+            MailboxRole::Trash,
+            "Trash",
+            803,
+        );
+        let source_id = repository
+            .upsert_message(&message(&account.account_id, false))
+            .expect("source message");
+        let public_id = repository
+            .message_public_id_by_local_id(&account.account_id, source_id)
+            .expect("source public id");
+        let translation = translation_fixture(&account.account_id, &public_id, "en");
+        repository
+            .save_message_translation(&translation)
+            .expect("save translation");
+
+        repository
+            .queue_message_action_for_account(
+                &account.account_id,
+                source_id,
+                MailboxRole::Inbox,
+                MessageActionKind::MoveToTrash,
+                Some(MailboxRole::Trash),
+            )
+            .expect("queue trash action");
+
+        let kept = repository
+            .get_message_translation(
+                &account.account_id,
+                &public_id,
+                &translation.source_fingerprint,
+            )
+            .expect("read translation")
+            .expect("translation survives moving to trash");
+        assert_eq!(kept.language, "en");
     }
 
     #[test]

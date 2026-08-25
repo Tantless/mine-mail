@@ -713,7 +713,7 @@ export function MessageView({
     }
     let active = true;
     Promise.resolve(
-      onLoadStoredTranslation(accountId, message.id, translationSourceKey),
+      onLoadStoredTranslation(accountId, message.id, translationRequestParts),
     )
       .then((stored) => {
         if (!active || !stored || !Array.isArray(stored.translatedParts)) return;
@@ -725,6 +725,7 @@ export function MessageView({
             translatedParts: stored.translatedParts,
             translatedCount: stored.translatedCount,
             totalCount: stored.totalCount,
+            translatedAtMs: stored.translatedAtMs,
             showTranslated: true,
           },
         );

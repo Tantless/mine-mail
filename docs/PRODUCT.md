@@ -273,6 +273,10 @@ existing visual system normally changes this document rather than `DESIGN.md`.
   in Trash offers permanent deletion, and every permanent deletion is confirmed.
 - Archive and Trash offer **移到收件箱**. This moves to Inbox without claiming to
   restore an unknown original mailbox.
+- Archiving a message, or moving it out of Archive back to Inbox, removes its
+  stored translation together with the action. The move converges the message
+  onto a new internal row, so the cached translation never survives the move and
+  the reopened message is translated afresh on request.
 - Mark read/unread changes the IMAP `\Seen` state. It updates the row immediately
   and synchronizes without a reader-body banner.
 - Star, read/unread, Archive, move-to-Inbox, move-to-Trash, and permanent-delete
@@ -498,7 +502,10 @@ existing visual system normally changes this document rather than `DESIGN.md`.
   its fingerprint no longer matches and the cached translation is discarded in
   favor of a fresh request. Runtime-only translation tasks are kept in a bounded
   cache, cleared on application exit; the persisted cache is per-account and
-  removed with the account. The browser demo build keeps translations in memory
+  removed with the account. Archiving a message or moving it out of Archive
+  deletes its stored translation in the same operation, so the archived message
+  never reopens with a translation that the move invalidated. The browser demo
+  build keeps translations in memory
   only and does not persist them. At most two messages translate at once;
   further messages wait in order and duplicate active requests are reused.
   When translation cannot

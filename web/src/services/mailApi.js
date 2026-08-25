@@ -998,10 +998,20 @@ export const mailApi = {
     return result;
   },
 
-  async getMessageTranslation(accountId, messageId, sourceFingerprint) {
+  async getMessageTranslation(accountId, messageId, parts) {
     if (isTauri) {
       const response = await desktopInvoke("get_message_translation", {
-        request: { accountId, messageId, sourceFingerprint },
+        request: {
+          accountId,
+          messageId,
+          parts: Array.isArray(parts)
+            ? parts.map((part) => ({
+                id: part.id,
+                format: part.format,
+                content: part.content,
+              }))
+            : [],
+        },
       });
       if (!response) return null;
       return {
