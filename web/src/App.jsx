@@ -8242,10 +8242,17 @@ export function App({ appUpdateClient } = {}) {
       remoteImageMode={settings.remoteImageMode}
       showIdlePoetry={settings.idlePoetryEnabled !== false}
       translationQueue={readerTranslationQueueRef.current}
-      onTranslateMessage={(parts, languageId) =>
-        mailApi.translateMailContent(parts, languageId)
+      onTranslateMessage={(parts, languageId, translationContext) =>
+        mailApi.translateMailContent(parts, languageId, translationContext)
       }
       onLoadTranslationConfig={mailApi.getAiConfig}
+      onLoadStoredTranslation={
+        typeof mailApi.getMessageTranslation === "function"
+          ? (accountId, messageId, sourceFingerprint) =>
+              mailApi.getMessageTranslation(accountId, messageId, sourceFingerprint)
+          : undefined
+      }
+      accountId={activeAccountId}
       onAgentConfigurationRequired={() =>
         showToast("请先前往设置界面完成AGENT配置", "warning")
       }

@@ -273,6 +273,10 @@ existing visual system normally changes this document rather than `DESIGN.md`.
   in Trash offers permanent deletion, and every permanent deletion is confirmed.
 - Archive and Trash offer **移到收件箱**. This moves to Inbox without claiming to
   restore an unknown original mailbox.
+- Archiving a message, or moving it out of Archive back to Inbox, removes its
+  stored translation together with the action. The move converges the message
+  onto a new internal row, so the cached translation never survives the move and
+  the reopened message is translated afresh on request.
 - Mark read/unread changes the IMAP `\Seen` state. It updates the row immediately
   and synchronizes without a reader-body banner.
 - Star, read/unread, Archive, move-to-Inbox, move-to-Trash, and permanent-delete
@@ -486,9 +490,23 @@ existing visual system normally changes this document rather than `DESIGN.md`.
   override and never updates the persisted preference. A completed translation
   keeps a language trigger beside **原文 / 译文**; choosing another language
   immediately queues a replacement. The previous translation remains readable
-  until the replacement succeeds and remains available if it fails. Translation
-  tasks and the latest successful result are kept in a bounded runtime-only
-  cache, cleared on application exit. At most two messages translate at once;
+  until the replacement succeeds and remains available if it fails. Completed
+  translations are persisted per message in the owning account's local mail
+  database (keyed by the message's public ID and the source fingerprint);
+  reopening the same message with unchanged content automatically shows the
+  most recent cached translation without calling the Provider again, and the
+  reader keeps the **原文 / 译文** toggle so the original remains reachable.
+  Re-translating the same message with a complete result replaces the stored
+  translation so only the latest one is kept; a partial result never overwrites
+  a previously cached complete translation. When the original content changes,
+  its fingerprint no longer matches and the cached translation is discarded in
+  favor of a fresh request. Runtime-only translation tasks are kept in a bounded
+  cache, cleared on application exit; the persisted cache is per-account and
+  removed with the account. Archiving a message or moving it out of Archive
+  deletes its stored translation in the same operation, so the archived message
+  never reopens with a translation that the move invalidated. The browser demo
+  build keeps translations in memory
+  only and does not persist them. At most two messages translate at once;
   further messages wait in order and duplicate active requests are reused.
   When translation cannot
   start because the Agent Provider, model, or API credential configuration is

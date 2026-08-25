@@ -1017,14 +1017,14 @@ struct StoredSessionContext {
     compaction_percent: u64,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum AiTranslationFormat {
     Plain,
     Html,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct AiTranslationPartRequest {
     pub id: String,
@@ -1038,9 +1038,18 @@ pub(crate) struct AiTranslationRequest {
     #[serde(default)]
     pub language_id: Option<String>,
     pub parts: Vec<AiTranslationPartRequest>,
+    /// Optional message context used to persist the finished translation.
+    /// All three values are required together; when absent the translation is
+    /// returned without being stored.
+    #[serde(default)]
+    pub account_id: Option<String>,
+    #[serde(default)]
+    pub message_id: Option<String>,
+    #[serde(default)]
+    pub source_fingerprint: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AiTranslationPartDto {
     pub id: String,
@@ -1054,6 +1063,21 @@ pub(crate) struct AiTranslationResultDto {
     pub parts: Vec<AiTranslationPartDto>,
     pub translated_count: usize,
     pub total_count: usize,
+}
+
+/// A persisted translation returned by `get_message_translation`. The source
+/// parts are included so the frontend can re-verify the fingerprint if needed;
+/// they never carry credentials or full RFC822 bodies.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct StoredMessageTranslationDto {
+    pub language: String,
+    pub source_fingerprint: String,
+    pub source_parts: Vec<AiTranslationPartDto>,
+    pub translated_parts: Vec<AiTranslationPartDto>,
+    pub translated_count: i64,
+    pub total_count: i64,
+    pub translated_at_ms: i64,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -10737,20 +10761,55 @@ fn should_verify_unchanged(
         && retries < MAX_OPTIMIZATION_NO_WRITE_RETRIES
 }
 
-fn validate_translation_request(request: &AiTranslationRequest) -> Result<(), String> {
-    if request
-        .language_id
-        .as_deref()
-        .is_some_and(|language_id| translation_language(language_id).is_none())
-    {
-        return Err("AI 翻译语言无效，请重新选择。".to_owned());
+/// FNV-1a 32-bit fingerprint over UTF-16 code units, mirroring the frontend's
+/// `translationSourceFingerprint` exactly so persisted cache keys stay stable
+/// across the boundary. Fingerprints are derived from the raw source parts
+/// and never from a free-form client claim.
+pub(crate) fn translation_source_fingerprint(parts: &[AiTranslationPartRequest]) -> String {
+    let mut hash = 0x811c_9dc5u32;
+    let mut source_units = 0usize;
+    for part in parts {
+        let id = part.id.as_str();
+        let format = match part.format {
+            AiTranslationFormat::Plain => "plain",
+            AiTranslationFormat::Html => "html",
+        };
+        let content = part.content.as_str();
+        source_units += id.encode_utf16().count()
+            + format.encode_utf16().count()
+            + content.encode_utf16().count();
+        hash = translation_fingerprint_update(hash, id);
+        hash = translation_fingerprint_update(hash, "\0");
+        hash = translation_fingerprint_update(hash, format);
+        hash = translation_fingerprint_update(hash, "\0");
+        hash = translation_fingerprint_update(hash, content);
+        hash = translation_fingerprint_update(hash, "\u{1}");
     }
-    if request.parts.is_empty() || request.parts.len() > MAX_TRANSLATION_PARTS {
+    format!("{}:{}:{:08x}", parts.len(), source_units, hash)
+}
+
+fn translation_fingerprint_update(mut hash: u32, text: &str) -> u32 {
+    for unit in text.encode_utf16() {
+        hash ^= (unit & 0xff) as u32;
+        hash = hash.wrapping_mul(0x0100_0193);
+        hash ^= (unit >> 8) as u32;
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    hash
+}
+
+/// Validates the structure and size bounds of translation source parts.
+/// Shared by the translation command and the persisted-cache read so both
+/// sides normalize the same part shapes before fingerprinting.
+pub(crate) fn validate_translation_parts(
+    parts: &[AiTranslationPartRequest],
+) -> Result<(), String> {
+    if parts.is_empty() || parts.len() > MAX_TRANSLATION_PARTS {
         return Err("邮件翻译内容数量无效。".to_owned());
     }
     let mut ids = HashSet::new();
     let mut total_bytes = 0usize;
-    for part in &request.parts {
+    for part in parts {
         validate_opaque_id(&part.id, "翻译内容")?;
         if !ids.insert(part.id.as_str()) {
             return Err("邮件翻译内容标识重复。".to_owned());
@@ -10764,6 +10823,17 @@ fn validate_translation_request(request: &AiTranslationRequest) -> Result<(), St
         return Err("邮件正文内容过大，无法一次完成翻译。".to_owned());
     }
     Ok(())
+}
+
+fn validate_translation_request(request: &AiTranslationRequest) -> Result<(), String> {
+    if request
+        .language_id
+        .as_deref()
+        .is_some_and(|language_id| translation_language(language_id).is_none())
+    {
+        return Err("AI 翻译语言无效，请重新选择。".to_owned());
+    }
+    validate_translation_parts(&request.parts)
 }
 
 fn sanitize_translation_parts(
@@ -14540,17 +14610,101 @@ mod tests {
                 format: AiTranslationFormat::Plain,
                 content: "Hello".to_owned(),
             }],
+            account_id: None,
+            message_id: None,
+            source_fingerprint: None,
         };
         assert!(validate_translation_request(&valid).is_ok());
 
         let invalid = AiTranslationRequest {
             language_id: Some("unknown-language".to_owned()),
             parts: valid.parts.clone(),
+            account_id: None,
+            message_id: None,
+            source_fingerprint: None,
         };
         assert_eq!(
             validate_translation_request(&invalid),
             Err("AI 翻译语言无效，请重新选择。".to_owned())
         );
+    }
+
+    #[test]
+    fn fingerprint_matches_the_frontend_algorithm_known_answers() {
+        // Ground truth generated by executing the frontend
+        // `translationSourceFingerprint` in Node: the two sides must agree
+        // exactly or persisted cache keys silently diverge.
+        let empty = Vec::new();
+        assert_eq!(
+            super::translation_source_fingerprint(&empty),
+            "0:0:811c9dc5"
+        );
+        let subject_only = vec![AiTranslationPartRequest {
+            id: "message-subject".to_owned(),
+            format: AiTranslationFormat::Plain,
+            content: "Hello".to_owned(),
+        }];
+        assert_eq!(
+            super::translation_source_fingerprint(&subject_only),
+            "1:25:53e9b58e"
+        );
+        let two_parts = vec![
+            AiTranslationPartRequest {
+                id: "message-subject".to_owned(),
+                format: AiTranslationFormat::Plain,
+                content: "Hello".to_owned(),
+            },
+            AiTranslationPartRequest {
+                id: "body-text".to_owned(),
+                format: AiTranslationFormat::Plain,
+                content: "世界".to_owned(),
+            },
+        ];
+        assert_eq!(
+            super::translation_source_fingerprint(&two_parts),
+            "2:41:115f97f2"
+        );
+        let html_part = vec![AiTranslationPartRequest {
+            id: "body-html".to_owned(),
+            format: AiTranslationFormat::Html,
+            content: "<b>Hi</b>".to_owned(),
+        }];
+        assert_eq!(
+            super::translation_source_fingerprint(&html_part),
+            "1:22:15f82997"
+        );
+    }
+
+    #[test]
+    fn validate_translation_parts_rejects_duplicate_ids_and_empty_lists() {
+        let duplicate = vec![
+            AiTranslationPartRequest {
+                id: "body".to_owned(),
+                format: AiTranslationFormat::Plain,
+                content: "a".to_owned(),
+            },
+            AiTranslationPartRequest {
+                id: "body".to_owned(),
+                format: AiTranslationFormat::Plain,
+                content: "b".to_owned(),
+            },
+        ];
+        assert_eq!(
+            super::validate_translation_parts(&duplicate),
+            Err("邮件翻译内容标识重复。".to_owned())
+        );
+        assert_eq!(
+            super::validate_translation_parts(&[]),
+            Err("邮件翻译内容数量无效。".to_owned())
+        );
+        assert!(super::validate_translation_parts(&[
+            AiTranslationPartRequest {
+                id: "body-text".to_owned(),
+                format: AiTranslationFormat::Plain,
+                content: "Hello".to_owned(),
+            }
+        ])
+        .is_ok());
     }
 
     #[test]

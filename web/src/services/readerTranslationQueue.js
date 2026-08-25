@@ -104,6 +104,7 @@ export function createReaderTranslationQueue(options = {}) {
         requestedLanguage: null,
         translatedParts: Array.isArray(result?.parts) ? result.parts : [],
         showTranslated: true,
+        completedAtMs: Date.now(),
         error: null,
         notice: typeof result?.notice === "string" ? result.notice : null,
         updatedAt: Date.now(),
@@ -257,10 +258,66 @@ export function createReaderTranslationQueue(options = {}) {
     publish();
   };
 
+  const restoreCompleted = (
+    key,
+    sourceFingerprint,
+    {
+      language,
+      translatedParts,
+      translatedCount = 0,
+      totalCount = 0,
+      translatedAtMs = 0,
+      showTranslated = true,
+    } = {},
+  ) => {
+    const normalizedKey = String(key || "").trim();
+    const normalizedFingerprint = String(sourceFingerprint || "").trim();
+    const normalizedCompletedAt = Number(translatedAtMs);
+    if (!normalizedKey || !normalizedFingerprint) return false;
+    const current = entries.get(normalizedKey);
+    if (current && current.sourceFingerprint !== normalizedFingerprint) {
+      return false;
+    }
+    // A persisted read only seeds a record that is not currently competing:
+    // an in-flight runtime task (queued or loading) represents the newest user
+    // intent, and a newer runtime completion wins over an older persisted one.
+    // Ties favor the runtime result because it is the same or fresher source.
+    if (current && ["queued", "loading"].includes(current.status)) {
+      return false;
+    }
+    if (current?.status === "completed" && Number.isFinite(normalizedCompletedAt)) {
+      const runtimeCompletedAt = Number.isFinite(current.completedAtMs)
+        ? current.completedAtMs
+        : 0;
+      if (normalizedCompletedAt <= runtimeCompletedAt) {
+        return false;
+      }
+    }
+    entries.set(normalizedKey, {
+      ...current,
+      jobId: current?.jobId ?? 0,
+      sourceFingerprint: normalizedFingerprint,
+      status: "completed",
+      language: String(language || "").trim() || current?.language || null,
+      requestedLanguage: null,
+      translatedParts: Array.isArray(translatedParts) ? translatedParts : current?.translatedParts || [],
+      showTranslated: Boolean(showTranslated),
+      completedAtMs: Number.isFinite(normalizedCompletedAt)
+        ? normalizedCompletedAt
+        : Date.now(),
+      error: null,
+      notice: null,
+      updatedAt: Date.now(),
+    });
+    publish();
+    return true;
+  };
+
   return {
     enqueue,
     getSnapshot,
     setShowTranslated,
+    restoreCompleted,
     subscribe(listener) {
       listeners.add(listener);
       return () => listeners.delete(listener);

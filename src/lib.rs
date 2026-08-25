@@ -18,7 +18,8 @@ mod models;
 mod smtp_client;
 
 pub use backend::{
-    ArchiveFolderCandidate, InboxMonitor, InboxMonitorMode, MailBackend, PermanentDeletePlan,
+    ArchiveFolderCandidate, InboxMonitor, InboxMonitorMode, MailBackend, MessageTranslation,
+    PermanentDeletePlan,
 };
 pub use config::{AccountConfig, AuthenticationKind, ServerConfig, SmtpSecurity};
 pub use error::{MailError, Result};

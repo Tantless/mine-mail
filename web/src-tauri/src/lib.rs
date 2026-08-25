@@ -25,11 +25,12 @@ use mine_mail::{
     DraftAttachmentMutationOutcome, DraftDeleteKind, DraftDto as CoreDraftDto, DraftSaveKind,
     DraftSaveOutcome, ForwardContext, ForwardPreparationError, ForwardPreparationErrorKind,
     ForwardPreparationOutcome, ForwardQuotedRenderMode, ForwardWarning, InboxMessage, MailAddress,
-    MailBackend, MailboxRole, OutboxItem, OutboxRecipientGroups, OutboxStatus, PreparedForward,
-    ReplyContext, StationeryTheme, outbox_body_html, outbox_body_text, outbox_has_reply_headers,
-    outbox_message_id, outbox_preview, outbox_sent_at, outbox_subject, sanitize_compose_html,
+    MailBackend, MailboxRole, MessageTranslation, OutboxItem, OutboxRecipientGroups, OutboxStatus,
+    PreparedForward, ReplyContext, StationeryTheme, outbox_body_html, outbox_body_text,
+    outbox_has_reply_headers, outbox_message_id, outbox_preview, outbox_sent_at, outbox_subject,
+    sanitize_compose_html,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, RunEvent, State, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt as AutostartManagerExt};
 use tauri_plugin_dialog::DialogExt;
@@ -42,10 +43,12 @@ use account::{
 use ai::{
     AiConfigDto, AiConnectionTestDto, AiContact, AiContextUsageDto, AiContextUsageRequest,
     AiExecutionContext, AiModelCatalogDto, AiModelListDto, AiProviderRegistryDto,
-    AiProviderTestResultDto, AiRuntime, AiSessionDto, AiSessionListItemDto, AiTranslationRequest,
+    AiProviderTestResultDto, AiRuntime, AiSessionDto, AiSessionListItemDto,
+    AiTranslationPartDto, AiTranslationPartRequest, AiTranslationRequest,
     AiTranslationResultDto, AiTurnEvent, AiTurnRequest, AiTurnResultDto, CheckAiConnectionRequest,
     ReorderAiProviderInstancesRequest, ResolveAiProposalRequest, ResolveAiProposalResultDto,
-    SaveAiConfigRequest, SaveAiProviderInstanceRequest, record_patch_outcome,
+    SaveAiConfigRequest, SaveAiProviderInstanceRequest, StoredMessageTranslationDto,
+    record_patch_outcome, translation_source_fingerprint, validate_translation_parts,
 };
 use contacts::{ContactDirectoryDto, ContactRuntime};
 use desktop::{
@@ -1470,12 +1473,68 @@ async fn refresh_ai_model_catalog(ai: State<'_, AiRuntime>) -> CommandResult<AiM
 #[tauri::command]
 async fn translate_mail_content(
     ai: State<'_, AiRuntime>,
+    backend: State<'_, BackendState>,
     request: AiTranslationRequest,
 ) -> CommandResult<AiTranslationResultDto> {
     diagnostics::command_async(
         "translate_mail_content",
         DiagnosticFields::default(),
-        async { ai.inner().clone().translate(request).await },
+        async {
+            let context = translation_persistence_context(&request)
+                .map_err(|error| error.to_string())?;
+            let result = ai.inner().clone().translate(request.clone()).await?;
+            if let Some(translation) = stored_message_translation(&request, &result, context.as_ref())
+            {
+                if let Ok(local) = backend
+                    .local_for(&translation.account_id)
+                    .map_err(|error| mine_mail::MailError::Config(error))
+                {
+                    if let Err(error) = local.repository().save_message_translation(&translation)
+                    {
+                        diagnostics::limited_failure(
+                            "translation_persist_failed",
+                            "translate_mail_content",
+                            Some(&translation.account_id),
+                            diagnostics::mail_error_kind(&error),
+                        );
+                    }
+                }
+            }
+            Ok(result)
+        },
+    )
+    .await
+}
+
+#[tauri::command]
+async fn get_message_translation(
+    backend: State<'_, BackendState>,
+    request: GetMessageTranslationRequest,
+) -> CommandResult<Option<StoredMessageTranslationDto>> {
+    diagnostics::command_async(
+        "get_message_translation",
+        DiagnosticFields::default(),
+        async {
+            mailbox_api::validate_message_id(&request.message_id)?;
+            validate_translation_parts(&request.parts)?;
+            let source_fingerprint = translation_source_fingerprint(&request.parts);
+            let local = backend
+                .local_for(&request.account_id)
+                .map_err(|error| mine_mail::MailError::Config(error))
+                .map_err(safe_mail_error)?;
+            let stored = local
+                .repository()
+                .get_message_translation(
+                    &request.account_id,
+                    &request.message_id,
+                    &source_fingerprint,
+                )
+                .map_err(safe_mail_error)?;
+            stored
+                .map(stored_message_translation_dto)
+                .transpose()
+                .map_err(safe_mail_error)
+        },
     )
     .await
 }
@@ -3085,6 +3144,135 @@ fn safe_mail_error(error: mine_mail::MailError) -> String {
     }
 }
 
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct GetMessageTranslationRequest {
+    account_id: String,
+    message_id: String,
+    parts: Vec<AiTranslationPartRequest>,
+}
+
+/// Message context for persisting a finished translation. All three fields
+/// must be provided together; partial provision is a client error and must
+/// not silently skip persistence. The client-claimed fingerprint is only
+/// accepted when it matches the fingerprint Rust computes from the verified
+/// source parts, and the stored fingerprint is always the Rust-derived one.
+struct TranslationPersistenceContext {
+    account_id: String,
+    public_id: String,
+    source_fingerprint: String,
+}
+
+fn translation_persistence_context(
+    request: &AiTranslationRequest,
+) -> Result<Option<TranslationPersistenceContext>, mine_mail::MailError> {
+    let account_id = request.account_id.as_deref().map(str::trim).unwrap_or("");
+    let public_id = request.message_id.as_deref().map(str::trim).unwrap_or("");
+    let claimed_fingerprint = request
+        .source_fingerprint
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("");
+    if account_id.is_empty() && public_id.is_empty() && claimed_fingerprint.is_empty() {
+        return Ok(None);
+    }
+    if account_id.is_empty() || public_id.is_empty() || claimed_fingerprint.is_empty() {
+        return Err(mine_mail::MailError::Validation(
+            "翻译持久化上下文不完整，账户、消息与源指纹必须同时提供或全部省略。".to_owned(),
+        ));
+    }
+    let computed = translation_source_fingerprint(&request.parts);
+    if claimed_fingerprint != computed {
+        return Err(mine_mail::MailError::Validation(
+            "翻译源指纹不匹配，译文无法安全缓存，请刷新邮件后重试。".to_owned(),
+        ));
+    }
+    Ok(Some(TranslationPersistenceContext {
+        account_id: account_id.to_owned(),
+        public_id: public_id.to_owned(),
+        source_fingerprint: computed,
+    }))
+}
+
+/// Builds the persistence record when the translation request names a message
+/// and the outcome is complete. Partial translations are never stored so a
+/// degraded result cannot overwrite a previously cached complete one. The
+/// source fingerprint and source parts come from the verified request parts.
+fn stored_message_translation(
+    request: &AiTranslationRequest,
+    result: &AiTranslationResultDto,
+    context: Option<&TranslationPersistenceContext>,
+) -> Option<MessageTranslation> {
+    if result.translated_count != result.total_count {
+        return None;
+    }
+    let context = context?;
+    let source_parts_json = serde_json::to_string(&request.parts).ok()?;
+    let translated_parts_json = serde_json::to_string(&result.parts).ok()?;
+    Some(MessageTranslation {
+        account_id: context.account_id.clone(),
+        public_id: context.public_id.clone(),
+        language: result.language.clone(),
+        source_fingerprint: context.source_fingerprint.clone(),
+        source_parts_json,
+        translated_parts_json,
+        translated_count: result.translated_count as i64,
+        total_count: result.total_count as i64,
+        translated_at_ms: now_unix_ms(),
+    })
+}
+
+/// Reads a persisted translation back for the reader. The record is accepted
+/// only when its stored source parts re-derive the stored fingerprint, the
+/// counts are consistent, and the part identities line up. Corrupt or
+/// self-inconsistent records surface as an error instead of silently
+/// degrading to an empty translation.
+fn stored_message_translation_dto(
+    stored: MessageTranslation,
+) -> Result<StoredMessageTranslationDto, mine_mail::MailError> {
+    let source_parts: Vec<AiTranslationPartRequest> =
+        serde_json::from_str(&stored.source_parts_json)?;
+    let translated_parts: Vec<AiTranslationPartDto> =
+        serde_json::from_str(&stored.translated_parts_json)?;
+    let consistent = !source_parts.is_empty()
+        && !translated_parts.is_empty()
+        && source_parts.len() == translated_parts.len()
+        && source_parts
+            .iter()
+            .zip(&translated_parts)
+            .all(|(source, translated)| source.id == translated.id)
+        && stored.translated_count == stored.total_count
+        && stored.translated_count > 0
+        && translation_source_fingerprint(&source_parts) == stored.source_fingerprint;
+    if !consistent {
+        return Err(mine_mail::MailError::Validation(
+            "缓存的译文已损坏，需要重新翻译。".to_owned(),
+        ));
+    }
+    Ok(StoredMessageTranslationDto {
+        language: stored.language,
+        source_fingerprint: stored.source_fingerprint,
+        source_parts: source_parts
+            .into_iter()
+            .map(|part| AiTranslationPartDto {
+                id: part.id,
+                content: part.content,
+            })
+            .collect(),
+        translated_parts,
+        translated_count: stored.translated_count,
+        total_count: stored.total_count,
+        translated_at_ms: stored.translated_at_ms,
+    })
+}
+
+fn now_unix_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or(0)
+}
+
 fn initialize_state(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     diagnostics::install_panic_hook();
     diagnostics::cleanup_on_startup(app.handle());
@@ -3340,6 +3528,7 @@ pub fn run() {
             test_ai_provider_capabilities,
             refresh_ai_model_catalog,
             translate_mail_content,
+            get_message_translation,
             run_ai_turn,
             cancel_ai_turn,
             resolve_ai_proposal_group,
@@ -3457,9 +3646,16 @@ mod tests {
         OutboxMessageDto, ReplyContextDto, Url, WebviewNavigationDecision,
         assert_no_private_mail_coordinates, classify_webview_navigation,
         delivery_unknown_decision_name, is_background_launch, requested_autostart_change,
-        sanitize_compose_request, startup_actions, validate_delivery_unknown_request,
-        validate_draft_attachment_id, validate_draft_id, validate_external_url, validate_outbox_id,
+        sanitize_compose_request, startup_actions, stored_message_translation,
+        stored_message_translation_dto, translation_persistence_context,
+        validate_delivery_unknown_request, validate_draft_attachment_id, validate_draft_id,
+        validate_external_url, validate_outbox_id,
     };
+    use crate::ai::{
+        AiTranslationFormat, AiTranslationPartDto, AiTranslationPartRequest, AiTranslationRequest,
+        AiTranslationResultDto, translation_source_fingerprint,
+    };
+    use mine_mail::MessageTranslation;
 
     fn rich_message() -> InboxMessage {
         InboxMessage {
@@ -3620,6 +3816,251 @@ mod tests {
         assert!(legacy_selected["recipient_groups"].is_null());
         assert_no_private_mail_coordinates(&legacy_summary);
         assert_no_private_mail_coordinates(&legacy_selected);
+    }
+
+    fn translation_parts() -> Vec<AiTranslationPartRequest> {
+        vec![
+            AiTranslationPartRequest {
+                id: "message-subject".to_owned(),
+                format: AiTranslationFormat::Plain,
+                content: "Hello".to_owned(),
+            },
+            AiTranslationPartRequest {
+                id: "body-text".to_owned(),
+                format: AiTranslationFormat::Plain,
+                content: "世界".to_owned(),
+            },
+        ]
+    }
+
+    fn translation_request_with_context(
+        parts: Vec<AiTranslationPartRequest>,
+        account_id: Option<&str>,
+        message_id: Option<&str>,
+        source_fingerprint: Option<&str>,
+    ) -> AiTranslationRequest {
+        AiTranslationRequest {
+            language_id: None,
+            parts,
+            account_id: account_id.map(str::to_owned),
+            message_id: message_id.map(str::to_owned),
+            source_fingerprint: source_fingerprint.map(str::to_owned),
+        }
+    }
+
+    fn complete_translation_result(parts: Vec<AiTranslationPartDto>) -> AiTranslationResultDto {
+        AiTranslationResultDto {
+            language: "zh-Hans".to_owned(),
+            parts,
+            translated_count: 2,
+            total_count: 2,
+        }
+    }
+
+    #[test]
+    fn translation_persistence_context_requires_all_fields_or_none() {
+        let parts = translation_parts();
+        let fingerprint = translation_source_fingerprint(&parts);
+        let without_context =
+            translation_request_with_context(parts.clone(), None, None, None);
+        assert!(
+            translation_persistence_context(&without_context)
+                .expect("no-context request")
+                .is_none(),
+            "omitting the whole context keeps the in-memory translation path"
+        );
+
+        let partial = translation_request_with_context(
+            parts.clone(),
+            Some("primary"),
+            None,
+            Some(&fingerprint),
+        );
+        assert!(
+            translation_persistence_context(&partial).is_err(),
+            "partial context must be an explicit validation error, not a silent skip"
+        );
+
+        let full = translation_request_with_context(
+            parts.clone(),
+            Some("primary"),
+            Some("message-1"),
+            Some(&fingerprint),
+        );
+        let context = translation_persistence_context(&full)
+            .expect("full context request")
+            .expect("full context");
+        assert_eq!(context.account_id, "primary");
+        assert_eq!(context.public_id, "message-1");
+        assert_eq!(context.source_fingerprint, fingerprint);
+    }
+
+    #[test]
+    fn translation_persistence_context_rejects_a_client_claimed_fingerprint_mismatch() {
+        let parts = translation_parts();
+        let claimed_wrong = translation_request_with_context(
+            parts.clone(),
+            Some("primary"),
+            Some("message-1"),
+            Some("9:0:ffffffff"),
+        );
+        assert!(
+            translation_persistence_context(&claimed_wrong).is_err(),
+            "a free-form client fingerprint must never be stored"
+        );
+    }
+
+    #[test]
+    fn stored_message_translation_keeps_only_complete_results_with_rust_fingerprint() {
+        let parts = translation_parts();
+        let fingerprint = translation_source_fingerprint(&parts);
+        let request = translation_request_with_context(
+            parts.clone(),
+            Some("primary"),
+            Some("message-1"),
+            Some(&fingerprint),
+        );
+        let context = translation_persistence_context(&request)
+            .expect("context request")
+            .expect("context");
+        let complete = complete_translation_result(vec![
+            AiTranslationPartDto {
+                id: "message-subject".to_owned(),
+                content: "你好".to_owned(),
+            },
+            AiTranslationPartDto {
+                id: "body-text".to_owned(),
+                content: "世界".to_owned(),
+            },
+        ]);
+
+        let record = stored_message_translation(&request, &complete, Some(&context))
+            .expect("complete translation must build a record");
+        assert_eq!(record.account_id, "primary");
+        assert_eq!(record.public_id, "message-1");
+        assert_eq!(record.source_fingerprint, fingerprint);
+        assert_eq!(record.translated_count, 2);
+        assert_eq!(record.total_count, 2);
+        let source_parts: Vec<AiTranslationPartRequest> =
+            serde_json::from_str(&record.source_parts_json).expect("source json");
+        assert_eq!(source_parts.len(), 2);
+        assert_eq!(translation_source_fingerprint(&source_parts), fingerprint);
+
+        let partial = AiTranslationResultDto {
+            language: "zh-Hans".to_owned(),
+            parts: complete.parts.clone(),
+            translated_count: 1,
+            total_count: 2,
+        };
+        assert!(
+            stored_message_translation(&request, &partial, Some(&context)).is_none(),
+            "a partial result must never overwrite the cached complete translation"
+        );
+        assert!(
+            stored_message_translation(&request, &complete, None).is_none(),
+            "a translation without message context is never persisted"
+        );
+    }
+
+    #[test]
+    fn stored_message_translation_dto_rejects_corrupt_or_inconsistent_records() {
+        let parts = translation_parts();
+        let fingerprint = translation_source_fingerprint(&parts);
+        let request = translation_request_with_context(
+            parts.clone(),
+            Some("primary"),
+            Some("message-1"),
+            Some(&fingerprint),
+        );
+        let context = translation_persistence_context(&request)
+            .expect("context request")
+            .expect("context");
+        let complete = complete_translation_result(vec![
+            AiTranslationPartDto {
+                id: "message-subject".to_owned(),
+                content: "你好".to_owned(),
+            },
+            AiTranslationPartDto {
+                id: "body-text".to_owned(),
+                content: "世界".to_owned(),
+            },
+        ]);
+        let valid = stored_message_translation(&request, &complete, Some(&context))
+            .expect("valid record");
+
+        let mut corrupt_json = valid.clone();
+        corrupt_json.source_parts_json = "{not json".to_owned();
+        assert!(
+            stored_message_translation_dto(corrupt_json).is_err(),
+            "corrupt stored JSON must surface as an error, not an empty translation"
+        );
+
+        let mut inconsistent_counts = valid.clone();
+        inconsistent_counts.translated_count = 1;
+        assert!(stored_message_translation_dto(inconsistent_counts).is_err());
+
+        let mut part_length_mismatch = valid.clone();
+        part_length_mismatch.translated_parts_json =
+            r#"[{"id":"message-subject","content":"你好"}]"#.to_owned();
+        assert!(stored_message_translation_dto(part_length_mismatch).is_err());
+
+        let mut id_mismatch = valid.clone();
+        id_mismatch.translated_parts_json =
+            r#"[{"id":"other","content":"你好"},{"id":"body-text","content":"世界"}]"#.to_owned();
+        assert!(stored_message_translation_dto(id_mismatch).is_err());
+
+        let mut stale_fingerprint = valid.clone();
+        stale_fingerprint.source_parts_json = serde_json::to_string(&vec![
+            AiTranslationPartRequest {
+                id: "message-subject".to_owned(),
+                format: AiTranslationFormat::Plain,
+                content: "Hola".to_owned(),
+            },
+            AiTranslationPartRequest {
+                id: "body-text".to_owned(),
+                format: AiTranslationFormat::Plain,
+                content: "世界".to_owned(),
+            },
+        ])
+        .expect("mutated source json");
+        assert!(
+            stored_message_translation_dto(stale_fingerprint).is_err(),
+            "a stored fingerprint that cannot be re-derived from the stored source is corrupt"
+        );
+    }
+
+    #[test]
+    fn stored_message_translation_dto_round_trips_a_consistent_record() {
+        let parts = translation_parts();
+        let fingerprint = translation_source_fingerprint(&parts);
+        let request = translation_request_with_context(
+            parts,
+            Some("primary"),
+            Some("message-1"),
+            Some(&fingerprint),
+        );
+        let context = translation_persistence_context(&request)
+            .expect("context request")
+            .expect("context");
+        let complete = complete_translation_result(vec![
+            AiTranslationPartDto {
+                id: "message-subject".to_owned(),
+                content: "你好".to_owned(),
+            },
+            AiTranslationPartDto {
+                id: "body-text".to_owned(),
+                content: "世界".to_owned(),
+            },
+        ]);
+        let valid = stored_message_translation(&request, &complete, Some(&context))
+            .expect("valid record");
+        let dto = stored_message_translation_dto(valid).expect("round trip");
+        assert_eq!(dto.language, "zh-Hans");
+        assert_eq!(dto.source_fingerprint, fingerprint);
+        assert_eq!(dto.translated_count, 2);
+        assert_eq!(dto.total_count, 2);
+        assert_eq!(dto.source_parts.len(), 2);
+        assert_eq!(dto.translated_parts[0].content, "你好");
     }
 
     #[test]

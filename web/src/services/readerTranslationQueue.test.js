@@ -145,4 +145,209 @@ describe("reader translation queue", () => {
     job.resolve({ parts: [{ id: "body", content: "English" }] });
     await flushPromises();
   });
+
+  it("restores a persisted translation as completed without running the task", () => {
+    const queue = createReaderTranslationQueue();
+    const run = vi.fn(() => Promise.resolve({ parts: [] }));
+
+    const restored = queue.restoreCompleted("message:9", "source:9", {
+      language: "zh-Hans",
+      translatedParts: [{ id: "message-subject", content: "你好" }],
+      translatedCount: 1,
+      totalCount: 1,
+      showTranslated: true,
+    });
+
+    expect(restored).toBe(true);
+    expect(run).not.toHaveBeenCalled();
+    expect(queue.getSnapshot("message:9", "source:9")).toMatchObject({
+      status: "completed",
+      language: "zh-Hans",
+      showTranslated: true,
+      translatedParts: [{ id: "message-subject", content: "你好" }],
+    });
+
+    // Enqueueing the same source with the same language must hit the restored
+    // cache instead of starting a new AI request.
+    expect(
+      queue.enqueue({
+        key: "message:9",
+        sourceFingerprint: "source:9",
+        language: "zh-Hans",
+        run,
+      }),
+    ).toBe(false);
+    expect(run).not.toHaveBeenCalled();
+
+    // A different fingerprint must not be served from the restored entry.
+    expect(queue.getSnapshot("message:9", "source:different")).toBeNull();
+  });
+
+  it("ignores restoring when the fingerprint is missing or mismatched", () => {
+    const queue = createReaderTranslationQueue();
+    expect(queue.restoreCompleted("", "source:1", { language: "ja" })).toBe(false);
+    expect(
+      queue.restoreCompleted("message:2", "", { language: "ja", translatedParts: [] }),
+    ).toBe(false);
+    expect(queue.getSnapshot("message:2", "source:2")).toBeNull();
+
+    queue.restoreCompleted("message:2", "source:2", {
+      language: "ja",
+      translatedParts: [{ id: "body", content: "一" }],
+    });
+    queue.restoreCompleted("message:2", "source:3", {
+      language: "fr",
+      translatedParts: [{ id: "body", content: "un" }],
+    });
+    expect(queue.getSnapshot("message:2", "source:2")).toMatchObject({
+      language: "ja",
+      translatedParts: [{ id: "body", content: "一" }],
+    });
+    expect(queue.getSnapshot("message:2", "source:3")).toBeNull();
+  });
+
+  it("never restores over a queued translation task", () => {
+    const queue = createReaderTranslationQueue({ maxConcurrent: 1 });
+    const first = deferred();
+    const second = deferred();
+    queue.enqueue({
+      key: "message:1",
+      sourceFingerprint: "source:1",
+      language: "ja",
+      run: vi.fn(() => first.promise),
+    });
+    queue.enqueue({
+      key: "message:9",
+      sourceFingerprint: "source:9",
+      language: "ja",
+      run: vi.fn(() => second.promise),
+    });
+    expect(queue.getSnapshot("message:9", "source:9")?.status).toBe("queued");
+
+    const restored = queue.restoreCompleted("message:9", "source:9", {
+      language: "zh-Hans",
+      translatedParts: [{ id: "body", content: "旧缓存" }],
+      translatedAtMs: Date.now(),
+      showTranslated: true,
+    });
+
+    expect(restored).toBe(false);
+    expect(queue.getSnapshot("message:9", "source:9")).toMatchObject({
+      status: "queued",
+      requestedLanguage: "ja",
+    });
+    expect(queue.getSnapshot("message:9", "source:9").translatedParts).toBeNull();
+  });
+
+  it("never restores over a loading translation task", async () => {
+    const queue = createReaderTranslationQueue();
+    queue.enqueue({
+      key: "message:9",
+      sourceFingerprint: "source:9",
+      language: "ja",
+      run: vi.fn(() => deferred().promise),
+    });
+    await flushPromises();
+    expect(queue.getSnapshot("message:9", "source:9")?.status).toBe("loading");
+
+    const restored = queue.restoreCompleted("message:9", "source:9", {
+      language: "zh-Hans",
+      translatedParts: [{ id: "body", content: "旧缓存" }],
+      translatedAtMs: Date.now(),
+      showTranslated: true,
+    });
+
+    expect(restored).toBe(false);
+    expect(queue.getSnapshot("message:9", "source:9")).toMatchObject({
+      status: "loading",
+      requestedLanguage: "ja",
+    });
+  });
+
+  it("does not replace a newer runtime completion with an older persisted one", async () => {
+    const queue = createReaderTranslationQueue();
+    const job = deferred();
+    queue.enqueue({
+      key: "message:9",
+      sourceFingerprint: "source:9",
+      language: "ja",
+      run: vi.fn(() => job.promise),
+    });
+    await flushPromises();
+    job.resolve({ parts: [{ id: "body", content: "运行时新结果" }] });
+    await flushPromises();
+    expect(queue.getSnapshot("message:9", "source:9")?.status).toBe("completed");
+
+    const restored = queue.restoreCompleted("message:9", "source:9", {
+      language: "zh-Hans",
+      translatedParts: [{ id: "body", content: "旧缓存" }],
+      translatedAtMs: Date.now() - 60_000,
+      showTranslated: true,
+    });
+
+    expect(restored).toBe(false);
+    expect(queue.getSnapshot("message:9", "source:9")).toMatchObject({
+      language: "ja",
+      translatedParts: [{ id: "body", content: "运行时新结果" }],
+    });
+  });
+
+  it("restores a persisted result only when it is strictly newer than the runtime one", async () => {
+    const queue = createReaderTranslationQueue();
+    const job = deferred();
+    queue.enqueue({
+      key: "message:9",
+      sourceFingerprint: "source:9",
+      language: "ja",
+      run: vi.fn(() => job.promise),
+    });
+    await flushPromises();
+    job.resolve({ parts: [{ id: "body", content: "运行时结果" }] });
+    await flushPromises();
+    const runtimeCompletedAt = queue.getSnapshot("message:9", "source:9")
+      .completedAtMs;
+    expect(runtimeCompletedAt).toBeGreaterThan(0);
+
+    const stale = queue.restoreCompleted("message:9", "source:9", {
+      language: "zh-Hans",
+      translatedParts: [{ id: "body", content: "旧于运行时" }],
+      translatedAtMs: runtimeCompletedAt - 5,
+      showTranslated: true,
+    });
+    expect(stale).toBe(false);
+    expect(queue.getSnapshot("message:9", "source:9")).toMatchObject({
+      language: "ja",
+      translatedParts: [{ id: "body", content: "运行时结果" }],
+    });
+
+    const newer = queue.restoreCompleted("message:9", "source:9", {
+      language: "zh-Hans",
+      translatedParts: [{ id: "body", content: "更新的持久化译文" }],
+      translatedAtMs: runtimeCompletedAt + 5,
+      showTranslated: true,
+    });
+    expect(newer).toBe(true);
+    expect(queue.getSnapshot("message:9", "source:9")).toMatchObject({
+      status: "completed",
+      language: "zh-Hans",
+      translatedParts: [{ id: "body", content: "更新的持久化译文" }],
+      showTranslated: true,
+    });
+    expect(queue.getSnapshot("message:9", "source:9").completedAtMs).toBe(
+      runtimeCompletedAt + 5,
+    );
+  });
+
+  it("restores with a completion timestamp on a fresh key", () => {
+    const queue = createReaderTranslationQueue();
+    expect(
+      queue.restoreCompleted("message:9", "source:9", {
+        language: "zh-Hans",
+        translatedParts: [{ id: "body", content: "缓存" }],
+        translatedAtMs: 1_234,
+        showTranslated: true,
+      }),
+    ).toBe(true);
+    expect(queue.getSnapshot("message:9", "source:9").completedAtMs).toBe(1_234);
+  });
 });

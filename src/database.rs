@@ -270,10 +270,26 @@ pub(crate) enum PreparedForwardInsert {
 /// SQLite connections are opened per operation so this value is `Send + Sync`
 /// and can safely be managed by Tauri's cross-thread application state.
 #[derive(Clone, Debug)]
-pub(crate) struct Repository {
+pub struct Repository {
     path: PathBuf,
     #[cfg(test)]
     test_metrics: Arc<RepositoryTestMetrics>,
+}
+
+/// A cached machine translation for one message. The internal `message_id`
+/// never leaves Rust; the frontend addresses translations by
+/// `(account_id, public_id)` plus a source fingerprint.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MessageTranslation {
+    pub account_id: String,
+    pub public_id: String,
+    pub language: String,
+    pub source_fingerprint: String,
+    pub source_parts_json: String,
+    pub translated_parts_json: String,
+    pub translated_count: i64,
+    pub total_count: i64,
+    pub translated_at_ms: i64,
 }
 
 #[cfg(test)]
@@ -660,6 +676,7 @@ impl Repository {
         migrate_gmail_incremental_sync_v23(&connection)?;
         migrate_message_page_cursors_v24(&connection)?;
         migrate_contact_activity_v25(&connection)?;
+        migrate_message_translations_v26(&connection)?;
         connection.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_drafts_remote_identity
                  ON drafts(account_id, remote_mailbox, remote_uid);
@@ -669,7 +686,7 @@ impl Repository {
              CREATE INDEX IF NOT EXISTS idx_messages_body_cache_lru
                  ON messages(account_id, body_last_accessed_at, id)
                  WHERE body_fetched = 1;
-             PRAGMA user_version = 25;",
+             PRAGMA user_version = 26;",
         )?;
         Ok(repository)
     }
@@ -2388,6 +2405,18 @@ impl Repository {
                 .expect("inserted message operation")
         };
         let receipt = message_mutation_receipt(&action);
+        // Archiving or un-archiving (Archive restore) converges the message
+        // onto a new internal row, which would later cascade-delete the
+        // cached translation bound to this row. Invalidate it in the same
+        // transaction so the queued intent and cache removal stay atomic.
+        if kind == MessageActionKind::Archive
+            || (kind == MessageActionKind::MoveToInbox && source_role == MailboxRole::Archive)
+        {
+            transaction.execute(
+                "DELETE FROM message_translations WHERE message_id = ?1",
+                params![message_id],
+            )?;
+        }
         transaction.commit()?;
         Ok(receipt)
     }
@@ -3730,6 +3759,100 @@ impl Repository {
                 entity: "message",
                 id: "opaque-id".to_owned(),
             })
+    }
+
+    /// Persists (or replaces) the cached translation for a message. The
+    /// message must exist in this account; its internal row ID is resolved
+    /// here so the caller never handles it. Re-saving the same message with a
+    /// newer translation overwrites the previous row — only the most recent
+    /// translation is kept.
+    pub fn save_message_translation(
+        &self,
+        translation: &MessageTranslation,
+    ) -> Result<()> {
+        validate_message_public_id(&translation.public_id)?;
+        let connection = self.connection()?;
+        let message_id = connection
+            .query_row(
+                "SELECT messages.id
+                 FROM messages
+                 WHERE messages.account_id = ?1
+                   AND (
+                       messages.public_id = ?2
+                       OR EXISTS (
+                           SELECT 1
+                           FROM message_public_id_aliases alias
+                           WHERE alias.account_id = messages.account_id
+                             AND alias.message_id = messages.id
+                             AND alias.public_id = ?2
+                       )
+                   )
+                 ORDER BY messages.public_id = ?2
+                 LIMIT 1",
+                params![translation.account_id, translation.public_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?
+            .ok_or_else(|| MailError::NotFound {
+                entity: "message",
+                id: "opaque-id".to_owned(),
+            })?;
+        connection.execute(
+            "INSERT INTO message_translations (
+                 message_id, account_id, public_id, language, source_fingerprint,
+                 source_parts_json, translated_parts_json, translated_count, total_count,
+                 translated_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(message_id) DO UPDATE SET
+                 account_id = excluded.account_id,
+                 public_id = excluded.public_id,
+                 language = excluded.language,
+                 source_fingerprint = excluded.source_fingerprint,
+                 source_parts_json = excluded.source_parts_json,
+                 translated_parts_json = excluded.translated_parts_json,
+                 translated_count = excluded.translated_count,
+                 total_count = excluded.total_count,
+                 translated_at_ms = excluded.translated_at_ms",
+            params![
+                message_id,
+                translation.account_id,
+                translation.public_id,
+                translation.language,
+                translation.source_fingerprint,
+                translation.source_parts_json,
+                translation.translated_parts_json,
+                translation.translated_count,
+                translation.total_count,
+                translation.translated_at_ms,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Reads the cached translation for a message, returning `None` when the
+    /// stored source fingerprint no longer matches the current original
+    /// content (the cache is stale and the caller must re-translate).
+    pub fn get_message_translation(
+        &self,
+        account_id: &str,
+        public_id: &str,
+        source_fingerprint: &str,
+    ) -> Result<Option<MessageTranslation>> {
+        validate_message_public_id(public_id)?;
+        let connection = self.connection()?;
+        let stored = connection
+            .query_row(
+                "SELECT account_id, public_id, language, source_fingerprint,
+                        source_parts_json, translated_parts_json, translated_count,
+                        total_count, translated_at_ms
+                 FROM message_translations
+                 WHERE account_id = ?1 AND public_id = ?2
+                 LIMIT 1",
+                params![account_id, public_id],
+                row_to_message_translation,
+            )
+            .optional()?;
+        Ok(stored.filter(|item| item.source_fingerprint == source_fingerprint))
     }
 
     /// Converts a Rust-only local row identity to its opaque desktop identity.
@@ -7566,6 +7689,35 @@ fn migrate_contact_activity_v25(connection: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Stores one cached machine translation per message. `message_id` is the
+/// internal row ID (never exposed to the desktop), while `account_id` plus
+/// `public_id` form the stable lookup key used by the frontend. The row keeps a
+/// snapshot of the source parts so later reads can verify the fingerprint still
+/// matches the current original content; a mismatch means the cached
+/// translation no longer corresponds to the visible original.
+fn migrate_message_translations_v26(connection: &Connection) -> Result<()> {
+    let _schema_version: u32 =
+        connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    connection.execute_batch(
+        "CREATE TABLE IF NOT EXISTS message_translations (
+             message_id INTEGER PRIMARY KEY,
+             account_id TEXT NOT NULL,
+             public_id TEXT NOT NULL,
+             language TEXT NOT NULL,
+             source_fingerprint TEXT NOT NULL,
+             source_parts_json TEXT NOT NULL,
+             translated_parts_json TEXT NOT NULL,
+             translated_count INTEGER NOT NULL DEFAULT 0,
+             total_count INTEGER NOT NULL DEFAULT 0,
+             translated_at_ms INTEGER NOT NULL,
+             FOREIGN KEY (message_id) REFERENCES messages(id) ON DELETE CASCADE
+         );
+         CREATE INDEX IF NOT EXISTS idx_message_translations_account_public
+             ON message_translations(account_id, public_id);",
+    )?;
+    Ok(())
+}
+
 fn upsert_message_with_preview_state_on_connection(
     connection: &Connection,
     message: &InboxMessage,
@@ -9939,8 +10091,21 @@ fn row_to_contact_activity(row: &Row<'_>) -> rusqlite::Result<ContactActivity> {
     })
 }
 
-fn row_to_message(row: &Row<'_>) -> rusqlite::Result<InboxMessage> {
-    let sender_json: Option<String> = row.get(8)?;
+fn row_to_message_translation(row: &Row<'_>) -> rusqlite::Result<MessageTranslation> {
+    Ok(MessageTranslation {
+        account_id: row.get(0)?,
+        public_id: row.get(1)?,
+        language: row.get(2)?,
+        source_fingerprint: row.get(3)?,
+        source_parts_json: row.get(4)?,
+        translated_parts_json: row.get(5)?,
+        translated_count: row.get(6)?,
+        total_count: row.get(7)?,
+        translated_at_ms: row.get(8)?,
+    })
+}
+
+fn row_to_message(row: &Row<'_>) -> rusqlite::Result<InboxMessage> {    let sender_json: Option<String> = row.get(8)?;
     Ok(InboxMessage {
         id: row.get(0)?,
         account_id: row.get(1)?,
@@ -10109,7 +10274,8 @@ mod tests {
     use super::{
         DraftRecord, GmailSyncState, MAX_MESSAGE_CURSORS_PER_ACCOUNT,
         MAX_SUMMARY_PERSIST_BATCH_SIZE, MESSAGE_CURSOR_TTL_SECONDS, MailboxHistory, MailboxState,
-        NewDraftAttachment, Repository, StarredMailboxHistory, migrate_message_previews_v10,
+        MessageTranslation, NewDraftAttachment, Repository, StarredMailboxHistory,
+        migrate_message_previews_v10,
     };
     use crate::{
         AccountConfig, AttachmentDisposition, AttachmentMeta, ComposeFormat, Draft, ForwardContext,
@@ -15505,7 +15671,7 @@ mod tests {
         let version: u32 = connection
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .expect("schema version");
-        assert_eq!(version, 25);
+        assert_eq!(version, 26);
         let payload_index_exists: bool = connection
             .query_row(
                 "SELECT EXISTS(
@@ -15573,7 +15739,7 @@ mod tests {
             connection
                 .query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))
                 .expect("schema version"),
-            25
+            26
         );
         connection
             .execute(
@@ -15646,7 +15812,7 @@ mod tests {
         let version: u32 = connection
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .expect("schema version");
-        assert_eq!(version, 25);
+        assert_eq!(version, 26);
         assert!(
             connection
                 .execute(
@@ -15703,7 +15869,7 @@ mod tests {
         let version: u32 = connection
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .expect("schema version");
-        assert_eq!(version, 25);
+        assert_eq!(version, 26);
         assert!(
             super::table_has_column(&connection, "mailboxes", "starred_history_before_uid")
                 .unwrap()
@@ -15860,7 +16026,7 @@ mod tests {
                     .expect("schema version connection")
                     .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
                     .expect("schema version"),
-                25
+                26
             );
 
             assert_eq!(
@@ -16599,7 +16765,7 @@ mod tests {
         let version: u32 = connection
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .expect("schema version");
-        assert_eq!(version, 25);
+        assert_eq!(version, 26);
         for column in ["source_cleanup_pending", "destination_reconciled"] {
             assert!(
                 super::table_has_column(&connection, "pending_message_actions", column).unwrap()
@@ -16744,7 +16910,7 @@ mod tests {
         let version: u32 = connection
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .expect("schema version");
-        assert_eq!(version, 25);
+        assert_eq!(version, 26);
         for column in [
             "operation_id",
             "source_uid_validity",
@@ -16893,7 +17059,7 @@ Body' AS BLOB)
         let version: u32 = connection
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .expect("schema version");
-        assert_eq!(version, 25);
+        assert_eq!(version, 26);
         for column in [
             "local_version",
             "has_unsupported_content",
@@ -16973,5 +17139,375 @@ Body' AS BLOB)
             .unwrap();
         assert_eq!(old_index, 0);
         assert_eq!(new_index, 1);
+    }
+
+    fn translation_fixture(account_id: &str, public_id: &str, language: &str) -> MessageTranslation {
+        MessageTranslation {
+            account_id: account_id.to_owned(),
+            public_id: public_id.to_owned(),
+            language: language.to_owned(),
+            source_fingerprint: "1:9:1a2b3c4d".to_owned(),
+            source_parts_json: r#"[{"id":"message-subject","format":"plain","content":"Hi"}]"#.to_owned(),
+            translated_parts_json: r#"[{"id":"message-subject","content":"你好"}]"#.to_owned(),
+            translated_count: 1,
+            total_count: 1,
+            translated_at_ms: 1_700_000_000_000,
+        }
+    }
+
+    #[test]
+    fn message_translations_upsert_replaces_and_reads_only_when_fingerprint_matches() {
+        let (_directory, repository, account) = setup();
+        repository
+            .upsert_message(&message(&account.account_id, true))
+            .expect("message");
+        let public_id = repository
+            .list_mailbox_page(&account.account_id, MailboxRole::Inbox, None, 50, None)
+            .expect("page")
+            .items[0]
+            .public_id
+            .clone();
+
+        let first = translation_fixture(&account.account_id, &public_id, "zh-Hans");
+        repository
+            .save_message_translation(&first)
+            .expect("save first translation");
+
+        let stored = repository
+            .get_message_translation(&account.account_id, &public_id, &first.source_fingerprint)
+            .expect("read matching translation")
+            .expect("matching translation present");
+        assert_eq!(stored.language, "zh-Hans");
+        assert_eq!(stored.translated_parts_json, first.translated_parts_json);
+
+        // A different fingerprint (the original content changed) invalidates the cache.
+        assert!(
+            repository
+                .get_message_translation(&account.account_id, &public_id, "9:0:ffffffff")
+                .expect("read stale translation")
+                .is_none(),
+            "stale fingerprint must not return the cached translation"
+        );
+
+        // Re-saving overwrites so only the most recent translation is kept.
+        let mut replacement = translation_fixture(&account.account_id, &public_id, "ja");
+        replacement.source_fingerprint = "9:0:ffffffff".to_owned();
+        replacement.translated_parts_json =
+            r#"[{"id":"message-subject","content":"こんにちは"}]"#.to_owned();
+        repository
+            .save_message_translation(&replacement)
+            .expect("save replacement translation");
+
+        let count = repository
+            .connection()
+            .expect("connection")
+            .query_row(
+                "SELECT COUNT(*) FROM message_translations WHERE account_id = ?1",
+                params![&account.account_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .expect("translation row count");
+        assert_eq!(count, 1, "only the latest translation row is kept");
+
+        let latest = repository
+            .get_message_translation(&account.account_id, &public_id, "9:0:ffffffff")
+            .expect("read replacement")
+            .expect("replacement present");
+        assert_eq!(latest.language, "ja");
+        assert!(
+            repository
+                .get_message_translation(&account.account_id, &public_id, &first.source_fingerprint)
+                .expect("read old fingerprint")
+                .is_none(),
+            "old fingerprint no longer matches after replacement"
+        );
+    }
+
+    #[test]
+    fn message_translations_cascade_when_the_message_row_is_deleted() {
+        let (_directory, repository, account) = setup();
+        repository
+            .upsert_message(&message(&account.account_id, true))
+            .expect("message");
+        let public_id = repository
+            .list_mailbox_page(&account.account_id, MailboxRole::Inbox, None, 50, None)
+            .expect("page")
+            .items[0]
+            .public_id
+            .clone();
+        repository
+            .save_message_translation(&translation_fixture(&account.account_id, &public_id, "en"))
+            .expect("save translation");
+
+        repository
+            .connection()
+            .expect("connection")
+            .execute("DELETE FROM messages WHERE public_id = ?1", params![&public_id])
+            .expect("delete message");
+
+        assert_eq!(
+            repository
+                .connection()
+                .expect("connection")
+                .query_row(
+                    "SELECT COUNT(*) FROM message_translations WHERE account_id = ?1",
+                    params![&account.account_id],
+                    |row| row.get::<_, i64>(0),
+                )
+                .expect("translation row count"),
+            0,
+            "deleting the message must cascade to its translation row"
+        );
+    }
+
+    #[test]
+    fn archiving_removes_the_cached_translation_with_the_queued_action() {
+        let (_directory, repository, account) = setup();
+        initialize_mailbox(
+            &repository,
+            &account.account_id,
+            MailboxRole::Inbox,
+            "INBOX",
+            801,
+        );
+        initialize_mailbox(
+            &repository,
+            &account.account_id,
+            MailboxRole::Archive,
+            "Archive",
+            802,
+        );
+        let source_id = repository
+            .upsert_message(&message(&account.account_id, false))
+            .expect("source message");
+        let public_id = repository
+            .message_public_id_by_local_id(&account.account_id, source_id)
+            .expect("source public id");
+        let archived = translation_fixture(&account.account_id, &public_id, "en");
+        repository
+            .save_message_translation(&archived)
+            .expect("save translation");
+        let other_id = repository
+            .upsert_message(&message_with_identity(
+                &account.account_id,
+                "INBOX",
+                902,
+                "2026-01-01T00:00:00Z",
+                "other",
+            ))
+            .expect("other message");
+        let other_public_id = repository
+            .message_public_id_by_local_id(&account.account_id, other_id)
+            .expect("other public id");
+        let other = translation_fixture(&account.account_id, &other_public_id, "ja");
+        repository
+            .save_message_translation(&other)
+            .expect("save other translation");
+
+        repository
+            .queue_message_action_for_account(
+                &account.account_id,
+                source_id,
+                MailboxRole::Inbox,
+                MessageActionKind::Archive,
+                Some(MailboxRole::Archive),
+            )
+            .expect("queue archive action");
+
+        assert!(
+            repository
+                .get_message_translation(
+                    &account.account_id,
+                    &public_id,
+                    &archived.source_fingerprint,
+                )
+                .expect("read archived translation")
+                .is_none(),
+            "archiving must remove the moved message's cached translation"
+        );
+        let kept = repository
+            .get_message_translation(
+                &account.account_id,
+                &other_public_id,
+                &other.source_fingerprint,
+            )
+            .expect("read other translation")
+            .expect("other translation remains");
+        assert_eq!(kept.language, "ja");
+        assert_eq!(
+            repository
+                .get_message_by_public_id(&account.account_id, &public_id)
+                .expect("message remains")
+                .id,
+            source_id
+        );
+    }
+
+    #[test]
+    fn unarchiving_removes_the_cached_translation_with_the_queued_action() {
+        let (_directory, repository, account) = setup();
+        initialize_mailbox(
+            &repository,
+            &account.account_id,
+            MailboxRole::Inbox,
+            "INBOX",
+            801,
+        );
+        initialize_mailbox(
+            &repository,
+            &account.account_id,
+            MailboxRole::Archive,
+            "Archive",
+            802,
+        );
+        let mut archived = message(&account.account_id, false);
+        archived.mailbox = "Archive".to_owned();
+        let source_id = repository
+            .upsert_message(&archived)
+            .expect("archived message");
+        let public_id = repository
+            .message_public_id_by_local_id(&account.account_id, source_id)
+            .expect("archived public id");
+        let translation = translation_fixture(&account.account_id, &public_id, "en");
+        repository
+            .save_message_translation(&translation)
+            .expect("save translation");
+
+        repository
+            .queue_message_action_for_account(
+                &account.account_id,
+                source_id,
+                MailboxRole::Archive,
+                MessageActionKind::MoveToInbox,
+                Some(MailboxRole::Inbox),
+            )
+            .expect("queue unarchive action");
+
+        assert!(
+            repository
+                .get_message_translation(
+                    &account.account_id,
+                    &public_id,
+                    &translation.source_fingerprint,
+                )
+                .expect("read unarchived translation")
+                .is_none(),
+            "un-archiving must remove the moved message's cached translation"
+        );
+    }
+
+    #[test]
+    fn moving_to_trash_keeps_the_cached_translation() {
+        let (_directory, repository, account) = setup();
+        initialize_mailbox(
+            &repository,
+            &account.account_id,
+            MailboxRole::Inbox,
+            "INBOX",
+            801,
+        );
+        initialize_mailbox(
+            &repository,
+            &account.account_id,
+            MailboxRole::Trash,
+            "Trash",
+            803,
+        );
+        let source_id = repository
+            .upsert_message(&message(&account.account_id, false))
+            .expect("source message");
+        let public_id = repository
+            .message_public_id_by_local_id(&account.account_id, source_id)
+            .expect("source public id");
+        let translation = translation_fixture(&account.account_id, &public_id, "en");
+        repository
+            .save_message_translation(&translation)
+            .expect("save translation");
+
+        repository
+            .queue_message_action_for_account(
+                &account.account_id,
+                source_id,
+                MailboxRole::Inbox,
+                MessageActionKind::MoveToTrash,
+                Some(MailboxRole::Trash),
+            )
+            .expect("queue trash action");
+
+        let kept = repository
+            .get_message_translation(
+                &account.account_id,
+                &public_id,
+                &translation.source_fingerprint,
+            )
+            .expect("read translation")
+            .expect("translation survives moving to trash");
+        assert_eq!(kept.language, "en");
+    }
+
+    #[test]
+    fn v26_migration_creates_the_translation_table_and_upgrades_to_v26() {
+        let directory = TempDir::new().expect("temporary directory");
+        let path = directory.path().join("legacy-v25.sqlite3");
+        let legacy = create_legacy_core_fixture(&path);
+        legacy
+            .pragma_update(None, "user_version", 25)
+            .expect("v25 marker");
+        drop(legacy);
+
+        let upgraded = Repository::open(&path).expect("v26 upgrade");
+        let connection = upgraded.connection().expect("upgraded connection");
+        assert_eq!(
+            connection
+                .query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))
+                .expect("schema version"),
+            26
+        );
+        let table_exists: bool = connection
+            .query_row(
+                "SELECT EXISTS(
+                     SELECT 1 FROM sqlite_master
+                     WHERE type = 'table' AND name = 'message_translations'
+                 )",
+                [],
+                |row| row.get(0),
+            )
+            .expect("translation table");
+        assert!(table_exists);
+        let index_exists: bool = connection
+            .query_row(
+                "SELECT EXISTS(
+                     SELECT 1 FROM sqlite_master
+                     WHERE type = 'index' AND name = 'idx_message_translations_account_public'
+                 )",
+                [],
+                |row| row.get(0),
+            )
+            .expect("translation index");
+        assert!(index_exists);
+
+        // The new table accepts a row for an existing message.
+        let public_id = upgraded
+            .message_public_id_by_local_id("fixture", 1)
+            .expect("resolved fixture public id");
+        upgraded
+            .save_message_translation(&MessageTranslation {
+                account_id: "fixture".to_owned(),
+                public_id: public_id.clone(),
+                language: "zh-Hans".to_owned(),
+                source_fingerprint: "1:1:abcd1234".to_owned(),
+                source_parts_json: "[]".to_owned(),
+                translated_parts_json: "[]".to_owned(),
+                translated_count: 0,
+                total_count: 0,
+                translated_at_ms: 42,
+            })
+            .expect("save translation after upgrade");
+        assert!(
+            upgraded
+                .get_message_translation("fixture", &public_id, "1:1:abcd1234")
+                .expect("read migrated translation")
+                .is_some()
+        );
     }
 }
