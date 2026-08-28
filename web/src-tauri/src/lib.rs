@@ -1796,11 +1796,10 @@ fn save_draft(
 fn list_drafts(backend: State<'_, BackendState>) -> CommandResult<Vec<DraftDto>> {
     diagnostics::command("list_drafts", DiagnosticFields::default(), || {
         let backend = backend.local()?;
-        let drafts = backend.list_drafts().map_err(safe_mail_error)?;
-        drafts
-            .into_iter()
-            .map(|draft| complete_draft_dto(&backend, &draft.id))
-            .collect()
+        backend
+            .list_draft_dtos()
+            .map(|drafts| drafts.into_iter().map(Into::into).collect())
+            .map_err(safe_mail_error)
     })
 }
 

@@ -6472,6 +6472,10 @@ impl MailBackend {
         self.repository.list_drafts(&self.config.account_id)
     }
 
+    pub fn list_draft_dtos(&self) -> Result<Vec<DraftDto>> {
+        self.repository.list_draft_dtos(&self.config.account_id)
+    }
+
     /// Mark a draft deleted locally. The tombstone is hidden immediately and
     /// propagated safely on the next `sync_drafts` call.
     pub fn delete_draft(&self, draft_id: &str) -> Result<()> {

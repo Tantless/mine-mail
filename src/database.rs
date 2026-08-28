@@ -1,6 +1,6 @@
 use std::{
     cmp::Ordering,
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
     time::Duration,
@@ -24,7 +24,7 @@ use crate::{
     managed_attachments::ImportedManagedAttachment,
     mime::{build_envelope, draft_has_unsupported_content, reply_message_ids},
     models::{
-        AttachmentDisposition, AttachmentMeta, DraftAttachmentMeta, ForwardContext,
+        AttachmentDisposition, AttachmentMeta, DraftAttachmentMeta, DraftDto, ForwardContext,
         ForwardQuotedRenderMode, MailboxCapability, MailboxCapabilityStatus,
         MailboxCapabilityUnavailableReason, MailboxRole, MessageActionKind,
         MessageMutationErrorKind, MessageMutationReceipt, MessagePage, MessagePageCursor,
@@ -779,26 +779,7 @@ impl Repository {
         mailbox: &str,
     ) -> Result<Option<MailboxState>> {
         let connection = self.connection()?;
-        connection
-            .query_row(
-                "SELECT account_id, name, uid_validity, uid_next, highest_uid,
-                        highest_modseq, last_synced_at
-                 FROM mailboxes WHERE account_id = ?1 AND name = ?2",
-                params![account_id, mailbox],
-                |row| {
-                    Ok(MailboxState {
-                        account_id: row.get(0)?,
-                        mailbox: row.get(1)?,
-                        uid_validity: row.get(2)?,
-                        uid_next: row.get(3)?,
-                        highest_uid: row.get(4)?,
-                        highest_modseq: decode_optional_u64(5, row.get(5)?)?,
-                        last_synced_at: row.get(6)?,
-                    })
-                },
-            )
-            .optional()
-            .map_err(Into::into)
+        query_mailbox_state(&connection, account_id, mailbox)
     }
 
     pub(crate) fn upsert_mailbox_state(&self, state: &MailboxState) -> Result<()> {
@@ -980,22 +961,7 @@ impl Repository {
         mailbox: &str,
     ) -> Result<Option<MailboxHistory>> {
         let connection = self.connection()?;
-        connection
-            .query_row(
-                "SELECT history_before_uid, history_complete, remote_total
-                 FROM mailboxes
-                 WHERE account_id = ?1 AND name = ?2",
-                params![account_id, mailbox],
-                |row| {
-                    Ok(MailboxHistory {
-                        before_uid: row.get(0)?,
-                        complete: row.get(1)?,
-                        remote_total: row.get(2)?,
-                    })
-                },
-            )
-            .optional()
-            .map_err(Into::into)
+        query_mailbox_history(&connection, account_id, mailbox)
     }
 
     pub(crate) fn starred_mailbox_history(
@@ -1004,21 +970,7 @@ impl Repository {
         mailbox: &str,
     ) -> Result<Option<StarredMailboxHistory>> {
         let connection = self.connection()?;
-        connection
-            .query_row(
-                "SELECT starred_history_before_uid, starred_history_complete
-                 FROM mailboxes
-                 WHERE account_id = ?1 AND name = ?2",
-                params![account_id, mailbox],
-                |row| {
-                    Ok(StarredMailboxHistory {
-                        before_uid: row.get(0)?,
-                        complete: row.get(1)?,
-                    })
-                },
-            )
-            .optional()
-            .map_err(Into::into)
+        query_starred_mailbox_history(&connection, account_id, mailbox)
     }
 
     #[cfg(test)]
@@ -1258,13 +1210,7 @@ impl Repository {
         role: MailboxRole,
     ) -> Result<Option<String>> {
         let connection = self.connection()?;
-        Ok(connection
-            .query_row(
-                "SELECT mailbox FROM mailbox_roles WHERE account_id = ?1 AND role = ?2",
-                params![account_id, role.as_str()],
-                |row| row.get(0),
-            )
-            .optional()?)
+        query_assigned_mailbox(&connection, account_id, role)
     }
 
     pub(crate) fn set_mailbox_capability(
@@ -1335,16 +1281,7 @@ impl Repository {
         role: MailboxRole,
     ) -> Result<Option<MailboxCapability>> {
         let connection = self.connection()?;
-        connection
-            .query_row(
-                "SELECT role, status, display_name, unavailable_reason, retryable
-                 FROM mailbox_capabilities
-                 WHERE account_id = ?1 AND role = ?2",
-                params![account_id, role.as_str()],
-                row_to_mailbox_capability,
-            )
-            .optional()
-            .map_err(Into::into)
+        query_mailbox_capability(&connection, account_id, role)
     }
 
     /// Clears cached messages and all cursors after an IMAP UIDVALIDITY change.
@@ -3209,7 +3146,8 @@ impl Repository {
     ) -> Result<MessagePage> {
         let page_size = validate_page_size(page_size)?;
         let query = normalize_search_query(query)?;
-        let capability = self.mailbox_capability(account_id, role)?;
+        let mut connection = self.connection()?;
+        let capability = query_mailbox_capability(&connection, account_id, role)?;
         let Some(capability) = capability else {
             return Ok(unavailable_message_page(RemoteHistoryState::NotChecked));
         };
@@ -3224,25 +3162,27 @@ impl Repository {
             };
             return Ok(unavailable_message_page(state));
         }
-        let mailbox = self.mailbox_for_semantic_role(account_id, role)?;
-        let state =
-            self.mailbox_state(account_id, &mailbox)?
-                .ok_or_else(|| MailError::NotFound {
-                    entity: "mailbox",
-                    id: format!("{account_id}:{}", bounded_diagnostic_id(&mailbox)),
-                })?;
+        let mailbox = query_assigned_mailbox(&connection, account_id, role)?.ok_or_else(|| {
+            MailError::NotFound {
+                entity: "mailbox role",
+                id: format!("{account_id}:{}", role.as_str()),
+            }
+        })?;
+        let state = query_mailbox_state(&connection, account_id, &mailbox)?.ok_or_else(|| {
+            MailError::NotFound {
+                entity: "mailbox",
+                id: format!("{account_id}:{}", bounded_diagnostic_id(&mailbox)),
+            }
+        })?;
         let (history_before_uid, history_complete) = if flagged_only {
-            let history = self
-                .starred_mailbox_history(account_id, &mailbox)?
+            let history = query_starred_mailbox_history(&connection, account_id, &mailbox)?
                 .unwrap_or_default();
             (history.before_uid, history.complete)
         } else {
-            let history = self
-                .mailbox_history(account_id, &mailbox)?
-                .unwrap_or_default();
+            let history =
+                query_mailbox_history(&connection, account_id, &mailbox)?.unwrap_or_default();
             (history.before_uid, history.complete)
         };
-        let mut connection = self.connection()?;
         let decoded_cursor = cursor
             .map(|cursor| {
                 load_and_validate_message_cursor(
@@ -4318,15 +4258,157 @@ impl Repository {
 
     pub(crate) fn list_drafts(&self, account_id: &str) -> Result<Vec<Draft>> {
         let connection = self.connection()?;
-        let sql = format!(
-            "SELECT {DRAFT_COLUMNS} FROM drafts
-             WHERE account_id = ?1 AND is_deleted = 0
-             ORDER BY updated_at DESC, id DESC"
-        );
-        let mut statement = connection.prepare(&sql)?;
-        let rows = statement.query_map(params![account_id], row_to_draft)?;
-        rows.collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(Into::into)
+        query_active_drafts(&connection, account_id)
+    }
+
+    /// Loads the complete active-draft aggregates with one connection and a
+    /// fixed number of set-based queries. This keeps the IPC list path from
+    /// opening three additional SQLite connections for every draft.
+    pub(crate) fn list_draft_dtos(&self, account_id: &str) -> Result<Vec<DraftDto>> {
+        let connection = self.connection()?;
+        let drafts = query_active_drafts(&connection, account_id)?;
+        let mut attachments_by_draft: HashMap<String, Vec<DraftAttachmentMeta>> = HashMap::new();
+        {
+            let mut statement = connection.prepare(
+                "SELECT r.draft_id, b.id, b.name, b.mime_type, b.size_bytes,
+                        r.source_attachment_id
+                 FROM draft_attachment_refs r
+                 JOIN drafts d
+                   ON d.account_id = r.account_id
+                  AND d.id = r.draft_id
+                  AND d.local_version = r.draft_local_version
+                  AND d.is_deleted = 0
+                 JOIN managed_attachment_blobs b
+                   ON b.account_id = r.account_id AND b.id = r.blob_id
+                 WHERE r.account_id = ?1
+                 ORDER BY r.draft_id, r.position",
+            )?;
+            let rows = statement.query_map(params![account_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    DraftAttachmentMeta {
+                        id: row.get(1)?,
+                        name: row.get(2)?,
+                        mime_type: row.get(3)?,
+                        size_bytes: decode_u64(4, row.get(4)?)?,
+                        source_attachment_id: row.get(5)?,
+                    },
+                ))
+            })?;
+            for row in rows {
+                let (draft_id, attachment) = row?;
+                attachments_by_draft
+                    .entry(draft_id)
+                    .or_default()
+                    .push(attachment);
+            }
+        }
+
+        let mut source_attachments_by_draft: HashMap<String, Vec<AttachmentMeta>> = HashMap::new();
+        {
+            let mut statement = connection.prepare(
+                "SELECT a.draft_id, a.attachment_id, a.original_name,
+                        a.safe_display_name, a.mime_type, a.size_bytes, a.disposition
+                 FROM draft_forward_source_attachments a
+                 JOIN drafts d
+                   ON d.account_id = a.account_id
+                  AND d.id = a.draft_id
+                  AND d.is_deleted = 0
+                 JOIN draft_version_forward_context_refs r
+                   ON r.account_id = d.account_id
+                  AND r.draft_id = d.id
+                  AND r.draft_local_version = d.local_version
+                 WHERE a.account_id = ?1
+                 ORDER BY a.draft_id, a.position",
+            )?;
+            let rows = statement.query_map(params![account_id], |row| {
+                let disposition = row.get::<_, String>(6)?;
+                Ok((
+                    row.get::<_, String>(0)?,
+                    AttachmentMeta {
+                        id: row.get(1)?,
+                        original_name: row.get(2)?,
+                        safe_display_name: row.get(3)?,
+                        mime_type: row.get(4)?,
+                        size_bytes: decode_u64(5, row.get(5)?)?,
+                        size_is_estimate: false,
+                        disposition: attachment_disposition_from_column(6, disposition)?,
+                    },
+                ))
+            })?;
+            for row in rows {
+                let (draft_id, attachment) = row?;
+                source_attachments_by_draft
+                    .entry(draft_id)
+                    .or_default()
+                    .push(attachment);
+            }
+        }
+
+        let mut forward_context_by_draft = HashMap::new();
+        {
+            let mut statement = connection.prepare(
+                "SELECT c.draft_id, c.source_message_id, c.original_subject, c.from_json,
+                        c.to_json, c.cc_json, c.sent_at, c.quoted_text, c.quoted_html,
+                        c.quoted_render_mode
+                 FROM draft_forward_contexts c
+                 JOIN drafts d
+                   ON d.account_id = c.account_id
+                  AND d.id = c.draft_id
+                  AND d.is_deleted = 0
+                 JOIN draft_version_forward_context_refs r
+                   ON r.account_id = d.account_id
+                  AND r.draft_id = d.id
+                  AND r.draft_local_version = d.local_version
+                 WHERE c.account_id = ?1",
+            )?;
+            let rows = statement.query_map(params![account_id], |row| {
+                let draft_id = row.get::<_, String>(0)?;
+                let from_json = row.get::<_, Option<String>>(3)?;
+                let to_json = row.get::<_, String>(4)?;
+                let cc_json = row.get::<_, String>(5)?;
+                let quoted_render_mode = row.get::<_, Option<String>>(9)?;
+                Ok((
+                    draft_id,
+                    ForwardContext {
+                        source_message_id: row.get(1)?,
+                        original_subject: row.get(2)?,
+                        from: from_json
+                            .as_deref()
+                            .map(|value| decode_json(3, value))
+                            .transpose()?,
+                        to: decode_json(4, &to_json)?,
+                        cc: decode_json(5, &cc_json)?,
+                        sent_at: row.get(6)?,
+                        quoted_text: row.get(7)?,
+                        quoted_html: row.get(8)?,
+                        quoted_render_mode: quoted_render_mode
+                            .map(|value| forward_quoted_render_mode_from_column(9, value))
+                            .transpose()?,
+                        source_attachments: Vec::new(),
+                    },
+                ))
+            })?;
+            for row in rows {
+                let (draft_id, mut context) = row?;
+                context.source_attachments = source_attachments_by_draft
+                    .remove(&draft_id)
+                    .unwrap_or_default();
+                forward_context_by_draft.insert(draft_id, context);
+            }
+        }
+
+        Ok(drafts
+            .into_iter()
+            .map(|draft| {
+                let draft_id = draft.id.clone();
+                DraftDto {
+                    draft,
+                    attachments: attachments_by_draft.remove(&draft_id).unwrap_or_default(),
+                    forward_context: forward_context_by_draft.remove(&draft_id),
+                }
+            })
+            .collect())
     }
 
     pub(crate) fn list_draft_records(&self, account_id: &str) -> Result<Vec<DraftRecord>> {
@@ -8772,6 +8854,110 @@ fn mailbox_role_from_column(index: usize, value: String) -> rusqlite::Result<Mai
     MailboxRole::from_str(&value).ok_or_else(|| invalid_enum_column(index, &value))
 }
 
+fn query_mailbox_state(
+    connection: &Connection,
+    account_id: &str,
+    mailbox: &str,
+) -> Result<Option<MailboxState>> {
+    connection
+        .query_row(
+            "SELECT account_id, name, uid_validity, uid_next, highest_uid,
+                    highest_modseq, last_synced_at
+             FROM mailboxes WHERE account_id = ?1 AND name = ?2",
+            params![account_id, mailbox],
+            |row| {
+                Ok(MailboxState {
+                    account_id: row.get(0)?,
+                    mailbox: row.get(1)?,
+                    uid_validity: row.get(2)?,
+                    uid_next: row.get(3)?,
+                    highest_uid: row.get(4)?,
+                    highest_modseq: decode_optional_u64(5, row.get(5)?)?,
+                    last_synced_at: row.get(6)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(Into::into)
+}
+
+fn query_mailbox_history(
+    connection: &Connection,
+    account_id: &str,
+    mailbox: &str,
+) -> Result<Option<MailboxHistory>> {
+    connection
+        .query_row(
+            "SELECT history_before_uid, history_complete, remote_total
+             FROM mailboxes
+             WHERE account_id = ?1 AND name = ?2",
+            params![account_id, mailbox],
+            |row| {
+                Ok(MailboxHistory {
+                    before_uid: row.get(0)?,
+                    complete: row.get(1)?,
+                    remote_total: row.get(2)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(Into::into)
+}
+
+fn query_starred_mailbox_history(
+    connection: &Connection,
+    account_id: &str,
+    mailbox: &str,
+) -> Result<Option<StarredMailboxHistory>> {
+    connection
+        .query_row(
+            "SELECT starred_history_before_uid, starred_history_complete
+             FROM mailboxes
+             WHERE account_id = ?1 AND name = ?2",
+            params![account_id, mailbox],
+            |row| {
+                Ok(StarredMailboxHistory {
+                    before_uid: row.get(0)?,
+                    complete: row.get(1)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(Into::into)
+}
+
+fn query_assigned_mailbox(
+    connection: &Connection,
+    account_id: &str,
+    role: MailboxRole,
+) -> Result<Option<String>> {
+    connection
+        .query_row(
+            "SELECT mailbox FROM mailbox_roles WHERE account_id = ?1 AND role = ?2",
+            params![account_id, role.as_str()],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(Into::into)
+}
+
+fn query_mailbox_capability(
+    connection: &Connection,
+    account_id: &str,
+    role: MailboxRole,
+) -> Result<Option<MailboxCapability>> {
+    connection
+        .query_row(
+            "SELECT role, status, display_name, unavailable_reason, retryable
+             FROM mailbox_capabilities
+             WHERE account_id = ?1 AND role = ?2",
+            params![account_id, role.as_str()],
+            row_to_mailbox_capability,
+        )
+        .optional()
+        .map_err(Into::into)
+}
+
 fn mailbox_capability_status_from_column(
     index: usize,
     value: String,
@@ -9977,6 +10163,19 @@ fn row_to_message(row: &Row<'_>) -> rusqlite::Result<InboxMessage> {
     })
 }
 
+fn query_active_drafts(connection: &Connection, account_id: &str) -> Result<Vec<Draft>> {
+    let sql = format!(
+        "SELECT {DRAFT_COLUMNS} FROM drafts
+         WHERE account_id = ?1 AND is_deleted = 0
+         ORDER BY updated_at DESC, id DESC"
+    );
+    let mut statement = connection.prepare(&sql)?;
+    statement
+        .query_map(params![account_id], row_to_draft)?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(Into::into)
+}
+
 fn row_to_draft(row: &Row<'_>) -> rusqlite::Result<Draft> {
     let compose_format_json: String = row.get(7)?;
     let reply_context_json: Option<String> = row.get(8)?;
@@ -10898,6 +11097,91 @@ mod tests {
             },
             source_attachment_id: source_attachment_id.map(str::to_owned),
         }
+    }
+
+    #[test]
+    fn mailbox_page_uses_one_sqlite_connection_for_one_logical_read() {
+        let (_directory, repository, account) = setup();
+        let before = repository.summary_batch_metrics().0;
+
+        repository
+            .list_mailbox_page(&account.account_id, MailboxRole::Inbox, None, 50, None)
+            .expect("mailbox page");
+
+        assert_eq!(repository.summary_batch_metrics().0 - before, 1);
+    }
+
+    #[test]
+    fn complete_draft_list_uses_one_connection_and_set_based_queries() {
+        let (_directory, repository, account) = setup();
+        let first = draft_record(&account.account_id, "draft-one", "First", 1, 0);
+        let second = draft_record(&account.account_id, "draft-two", "Second", 1, 0);
+        repository.save_draft_record(&first).expect("first draft");
+        repository.save_draft_record(&second).expect("second draft");
+        let attachment = new_attachment("first.txt", Some("source-part"));
+        let attached = repository
+            .add_draft_attachments_if_local_version(
+                &account.account_id,
+                &first.draft.id,
+                first.local_version,
+                std::slice::from_ref(&attachment),
+                "2026-07-28T01:00:00Z",
+            )
+            .expect("attachment update")
+            .expect("current draft version");
+        let context = ForwardContext {
+            source_message_id: "source-message".to_owned(),
+            original_subject: "Source".to_owned(),
+            from: Some(MailAddress {
+                name: Some("Alice".to_owned()),
+                email: "alice@example.com".to_owned(),
+            }),
+            to: Vec::new(),
+            cc: Vec::new(),
+            sent_at: Some("2026-07-28T00:00:00Z".to_owned()),
+            quoted_text: "quoted".to_owned(),
+            quoted_html: None,
+            quoted_render_mode: Some(ForwardQuotedRenderMode::Plain),
+            source_attachments: vec![AttachmentMeta {
+                id: "source-part".to_owned(),
+                original_name: Some("source.txt".to_owned()),
+                safe_display_name: "source.txt".to_owned(),
+                mime_type: "text/plain".to_owned(),
+                size_bytes: 12,
+                size_is_estimate: false,
+                disposition: AttachmentDisposition::Attachment,
+            }],
+        };
+        repository
+            .save_forward_context_if_absent(&account.account_id, &first.draft.id, &context)
+            .expect("forward context");
+        let before = repository.summary_batch_metrics().0;
+
+        let drafts = repository
+            .list_draft_dtos(&account.account_id)
+            .expect("complete draft list");
+
+        assert_eq!(repository.summary_batch_metrics().0 - before, 1);
+        assert_eq!(drafts.len(), 2);
+        let first = drafts
+            .iter()
+            .find(|draft| draft.draft.id == first.draft.id)
+            .expect("first aggregate");
+        assert_eq!(first.draft.local_version, attached.local_version);
+        assert_eq!(first.attachments.len(), 1);
+        assert_eq!(first.attachments[0].id, attachment.imported.id);
+        assert_eq!(first.attachments[0].name, attachment.imported.name);
+        assert_eq!(
+            first.attachments[0].source_attachment_id.as_deref(),
+            Some("source-part")
+        );
+        assert_eq!(first.forward_context.as_ref(), Some(&context));
+        let second = drafts
+            .iter()
+            .find(|draft| draft.draft.id == second.draft.id)
+            .expect("second aggregate");
+        assert!(second.attachments.is_empty());
+        assert!(second.forward_context.is_none());
     }
 
     fn clear_attachment_digest_as_legacy_fixture(

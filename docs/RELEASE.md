@@ -396,6 +396,19 @@ usage scenario before changing visible behavior or interaction.
   [`src/database.rs`](../src/database.rs), and `MessageSummaryDto` in
   [`web/src-tauri/src/mailbox_api.rs`](../web/src-tauri/src/mailbox_api.rs).
 
+- [x] **DATA-04 — Consolidate fragmented SQLite reads.** Mailbox-page reads
+  previously opened separate connections for capability, role, state, history,
+  candidates, and cursor work. Draft-list IPC also opened one connection for the
+  list plus three more for every draft. **Implemented and verified.** A mailbox
+  page now performs its complete logical read through one connection. Complete
+  draft aggregates use one connection and fixed set-based queries for active
+  drafts, current-version attachments, forward contexts, and source attachments.
+  Connection-count regression tests cover an empty mailbox page and a multi-draft
+  aggregate containing both attachment kinds. Evidence: connection-aware mailbox
+  helpers and `list_draft_dtos` in [`src/database.rs`](../src/database.rs), plus
+  the desktop draft command in
+  [`web/src-tauri/src/lib.rs`](../web/src-tauri/src/lib.rs).
+
 - [ ] **SEARCH-01 — Measure and bound local search over complete cached bodies.**
   Search currently applies `lower(...) LIKE '%query%'` to several JSON/text
   columns and full `body_text` with no full-text index. The cost can approach a
