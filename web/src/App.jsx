@@ -18,6 +18,12 @@ import {
   mailApi,
 } from "./services/mailApi.js";
 import { createReaderTranslationQueue } from "./services/readerTranslationQueue.js";
+import {
+  bodySnapshot,
+  createBoundedBodyCache,
+  frontendBodyCacheLimits,
+  mailboxSummarySnapshot,
+} from "./services/messageBodyCache.js";
 import { WindowTitlebar } from "./components/WindowTitlebar.jsx";
 import { Sidebar } from "./components/Sidebar.jsx";
 import { MailList } from "./components/MailList.jsx";
@@ -543,28 +549,25 @@ function readFileAsDataUrl(file) {
 }
 const localDraftDebounceMs = 900;
 
-const cachedBodyFields = [
-  "body_text",
-  "body_html",
-  "body_render_mode",
-  "body_segments",
-  "body_html_available",
-  "body_html_loaded",
-  "has_remote_images",
-  "attachments",
-  "attachment_names",
-  "body_fetched",
-];
-
 function messageCacheKey(message, accountId = "unscoped") {
   const id = localMessageId(message);
   return id !== null ? `${accountId}:message:${id}` : null;
 }
 
-function bodySnapshot(message) {
-  return Object.fromEntries(
-    cachedBodyFields.map((field) => [field, message?.[field]]),
-  );
+function deleteAccountScopedEntries(state, accountId) {
+  const prefix = `${accountId}:`;
+  for (const key of [...state.keys()]) {
+    const encoded = String(key);
+    let belongsToAccount = key === accountId || encoded.startsWith(prefix);
+    if (!belongsToAccount && encoded.startsWith("[")) {
+      try {
+        belongsToAccount = JSON.parse(encoded)?.[0] === accountId;
+      } catch {
+        // Non-JSON keys are handled by the exact and prefix checks above.
+      }
+    }
+    if (belongsToAccount) state.delete(key);
+  }
 }
 
 function messageBodyIsReady(message) {
@@ -923,7 +926,12 @@ export function App({ appUpdateClient } = {}) {
   const selectionRequestRef = useRef(0);
   const selectedMessageIdRef = useRef(null);
   const readerOpenRef = useRef(false);
-  const messageBodyCacheRef = useRef(new Map());
+  const messageBodyCacheRef = useRef(null);
+  if (!messageBodyCacheRef.current) {
+    messageBodyCacheRef.current = createBoundedBodyCache(
+      frontendBodyCacheLimits,
+    );
+  }
   const readerTranslationQueueRef = useRef(null);
   if (!readerTranslationQueueRef.current) {
     readerTranslationQueueRef.current = createReaderTranslationQueue({
@@ -1845,7 +1853,7 @@ export function App({ appUpdateClient } = {}) {
             (items) =>
               items.map((mail) =>
                 localMessageId(mail) === messageId
-                  ? { ...mail, ...fullMessage }
+                  ? { ...mail, ...mailboxSummarySnapshot(fullMessage) }
                   : mail,
               ),
             accountId,
@@ -1962,14 +1970,16 @@ export function App({ appUpdateClient } = {}) {
     const next = capabilityMap(
       await mailApi.getMailboxCapabilities(accountId),
     );
+    if (mailboxCapabilityRequestRef.current.get(accountId) !== requestId) {
+      return next;
+    }
     const view = accountViewsRef.current.get(accountId) || {};
     accountViewsRef.current.set(accountId, {
       ...view,
       mailboxCapabilities: next,
     });
     if (
-      activeAccountIdRef.current === accountId &&
-      mailboxCapabilityRequestRef.current.get(accountId) === requestId
+      activeAccountIdRef.current === accountId
     ) {
       setMailboxCapabilities(next);
     }
@@ -2041,10 +2051,7 @@ export function App({ appUpdateClient } = {}) {
           normalizedQuery,
         );
         normalized.items = normalized.items.map((message) => {
-          const cachedBody = messageBodyCacheRef.current.get(
-            messageCacheKey(message, accountId),
-          );
-          let resolved = cachedBody ? { ...message, ...cachedBody } : message;
+          let resolved = message;
           const key = scopedRemoteFlagKey(resolved, accountId);
           const pending = key ? starRequestRef.current.get(key) : null;
           const starred = pending?.starred ?? hasFlag(resolved, "\\Flagged");
@@ -2265,10 +2272,7 @@ export function App({ appUpdateClient } = {}) {
           normalizedQuery,
         );
         normalized.items = normalized.items.map((message) => {
-          const cachedBody = messageBodyCacheRef.current.get(
-            messageCacheKey(message, accountId),
-          );
-          let resolved = cachedBody ? { ...message, ...cachedBody } : message;
+          let resolved = message;
           const key = scopedRemoteFlagKey(resolved, accountId);
           const pending = key ? starRequestRef.current.get(key) : null;
           const starred = pending?.starred ?? hasFlag(resolved, "\\Flagged");
@@ -2813,6 +2817,9 @@ export function App({ appUpdateClient } = {}) {
             createStarredMailboxPageStates(),
           mailboxCapabilities: capabilities,
         };
+        if (accountViewLoadsRef.current.get(accountId) !== operation) {
+          return null;
+        }
         accountViewsRef.current.set(accountId, view);
         return view;
       })()
@@ -7788,6 +7795,28 @@ export function App({ appUpdateClient } = {}) {
         options,
       );
       composerSessionsRef.current.delete(connectedAccount.accountId);
+      accountViewsRef.current.delete(connectedAccount.accountId);
+      accountViewLoadsRef.current.delete(connectedAccount.accountId);
+      messageBodyCacheRef.current.deletePrefix(`${connectedAccount.accountId}:`);
+      for (const state of [
+        mailListScrollPositionsRef.current,
+        mailboxPageRequestsRef.current,
+        mailboxRefreshFlightsRef.current,
+        mailboxProjectionInvalidationsRef.current,
+        mailboxSyncProgressRef.current,
+        mailboxCapabilityRequestRef.current,
+        mailboxRoleCreationRequestsRef.current,
+        contactsInvalidatedAccountsRef.current,
+        starRequestRef.current,
+        starStateRef.current,
+      ]) {
+        deleteAccountScopedEntries(state, connectedAccount.accountId);
+      }
+      if (
+        starredViewMessagesRef.current.accountId === connectedAccount.accountId
+      ) {
+        starredViewMessagesRef.current = { accountId: null, items: [] };
+      }
       await applyActiveAccount(result.status);
       if (result.localDataDeleted) {
         const ownerKey = normalizeAvatarEmail(connectedAccount.email);

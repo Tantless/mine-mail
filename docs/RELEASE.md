@@ -398,14 +398,15 @@ usage scenario before changing visible behavior or interaction.
   [`web/src/App.jsx`](../web/src/App.jsx).
 
 - [ ] **UI-01 — Profile long-session body retention and compose-time mail-list
-  rendering before changing frontend behavior.** `messageBodyCacheRef` is an
-  unbounded `Map` cleared mainly during account reconfiguration, while opened
-  bodies are also merged into retained account views. Compose body changes
-  publish top-level `App` state every 160 ms and `MailList` maps all mounted rows.
-  Reproduce with a long-running session, many opened bodies, a deeply scrolled
-  list, and active compose typing. Close only with recorded heap/render evidence
-  and a bounded result; do not infer a visual or interaction redesign from the
-  static finding alone. Evidence: body cache and compose publication in
+  rendering before changing frontend behavior.** The confirmed body-retention
+  portion is resolved: opened bodies now use a 24-entry, 32 MiB LRU, oversized
+  single bodies bypass that cache, hydrated body payloads no longer merge into
+  mailbox rows, and account removal retires its frontend caches. Unit tests cover
+  entry, byte, oversize, summary, and account-retirement bounds. The remaining
+  gate is to profile a deeply scrolled list during compose activity before
+  deciding whether row virtualization or render-boundary changes are warranted;
+  current editor snapshots use a 500 ms delay and do not publish top-level state
+  by default. Evidence: bounded body cache and mailbox projection handling in
   [`web/src/App.jsx`](../web/src/App.jsx), and list rendering in
   [`web/src/components/MailList.jsx`](../web/src/components/MailList.jsx).
 
