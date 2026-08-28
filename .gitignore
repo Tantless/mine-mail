@@ -17,7 +17,7 @@ web/src-tauri/google-oauth-client.json
 .env
 .env.*
 !.env.example
-todo.txt
+/todo/
 # Reasonix 本地工具文件
 .reasonix/
 reasonix.toml
