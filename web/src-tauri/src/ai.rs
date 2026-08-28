@@ -13,7 +13,7 @@ use mine_mail::{
     DraftAttachmentMeta, ForwardContext, MailBackend, ReplyContext, StationeryTheme,
     normalize_contact_email, sanitize_compose_html,
 };
-use reqwest::{Client, RequestBuilder, Url};
+use reqwest::{Client, RequestBuilder, Response, Url};
 use rusqlite::{Connection, OptionalExtension, params};
 use schemars::{JsonSchema, generate::SchemaSettings};
 use scraper::{Html, Node};
@@ -5374,12 +5374,16 @@ impl AiProvider {
             .await
             .map_err(|error| provider_network_error(error, &trace, request_bytes, started))?;
         let status = response.status();
-        let response_bytes = response.bytes().await.map_err(|error| {
-            provider_response_read_error(error, &trace, request_bytes, 0, started)
-        })?;
-        if response_bytes.len() > MAX_PROVIDER_RESPONSE_BYTES {
-            return Err("AI 服务返回的数据过大，已停止处理。".to_owned());
-        }
+        let response_bytes = read_bounded_provider_response(response)
+            .await
+            .map_err(|error| match error {
+                BoundedProviderResponseError::TooLarge => {
+                    "AI 服务返回的数据过大，已停止处理。".to_owned()
+                }
+                BoundedProviderResponseError::Read(error) => {
+                    provider_response_read_error(error, &trace, request_bytes, 0, started)
+                }
+            })?;
         if !status.is_success() {
             diagnostics::error(
                 "ai_provider_response_rejected",
@@ -5469,12 +5473,16 @@ impl AiProvider {
                 }
             })?;
         let status = response.status();
-        let response_bytes = response.bytes().await.map_err(|error| {
-            provider_response_read_error(error, &trace, request_bytes, 0, started)
-        })?;
-        if response_bytes.len() > MAX_PROVIDER_RESPONSE_BYTES {
-            return Err("AI 服务返回的数据过大，已停止处理。".to_owned());
-        }
+        let response_bytes = read_bounded_provider_response(response)
+            .await
+            .map_err(|error| match error {
+                BoundedProviderResponseError::TooLarge => {
+                    "AI 服务返回的数据过大，已停止处理。".to_owned()
+                }
+                BoundedProviderResponseError::Read(error) => {
+                    provider_response_read_error(error, &trace, request_bytes, 0, started)
+                }
+            })?;
         if !status.is_success() {
             diagnostics::error(
                 "ai_provider_response_rejected",
@@ -5577,12 +5585,16 @@ impl AiProvider {
             .await
             .map_err(|error| provider_network_error(error, &trace, request_bytes, started))?;
         let status = response.status();
-        let response_bytes = response.bytes().await.map_err(|error| {
-            provider_response_read_error(error, &trace, request_bytes, 0, started)
-        })?;
-        if response_bytes.len() > MAX_PROVIDER_RESPONSE_BYTES {
-            return Err("AI 服务返回的数据过大，已停止处理。".to_owned());
-        }
+        let response_bytes = read_bounded_provider_response(response)
+            .await
+            .map_err(|error| match error {
+                BoundedProviderResponseError::TooLarge => {
+                    "AI 服务返回的数据过大，已停止处理。".to_owned()
+                }
+                BoundedProviderResponseError::Read(error) => {
+                    provider_response_read_error(error, &trace, request_bytes, 0, started)
+                }
+            })?;
         if !status.is_success() {
             diagnostics::error(
                 "ai_provider_response_rejected",
@@ -5716,13 +5728,16 @@ impl AiProvider {
             }
         })?;
         let status = response.status();
-        let response_bytes = response
-            .bytes()
+        let response_bytes = read_bounded_provider_response(response)
             .await
-            .map_err(|_| "模型列表响应读取失败，请重试。".to_owned())?;
-        if response_bytes.len() > MAX_PROVIDER_RESPONSE_BYTES {
-            return Err("模型列表返回的数据过大，已停止处理。".to_owned());
-        }
+            .map_err(|error| match error {
+                BoundedProviderResponseError::TooLarge => {
+                    "模型列表返回的数据过大，已停止处理。".to_owned()
+                }
+                BoundedProviderResponseError::Read(_) => {
+                    "模型列表响应读取失败，请重试。".to_owned()
+                }
+            })?;
         if !status.is_success() {
             diagnostics::error(
                 "ai_model_list_failed",
@@ -5798,13 +5813,17 @@ impl AiProvider {
             .await
             .map_err(|_| "Responses 上下文压缩暂时不可用。".to_owned())?;
         let status = response.status();
-        let bytes = response
-            .bytes()
-            .await
-            .map_err(|_| "Responses 上下文压缩结果读取失败。".to_owned())?;
-        if bytes.len() > MAX_PROVIDER_RESPONSE_BYTES {
-            return Err("Responses 上下文压缩结果过大。".to_owned());
-        }
+        let bytes =
+            read_bounded_provider_response(response)
+                .await
+                .map_err(|error| match error {
+                    BoundedProviderResponseError::TooLarge => {
+                        "Responses 上下文压缩结果过大。".to_owned()
+                    }
+                    BoundedProviderResponseError::Read(_) => {
+                        "Responses 上下文压缩结果读取失败。".to_owned()
+                    }
+                })?;
         if !status.is_success() {
             return Err(format!(
                 "Responses 上下文压缩不可用（HTTP {}）。",
@@ -5933,13 +5952,16 @@ impl AiProvider {
             }
         })?;
         let status = response.status();
-        let response_bytes = response
-            .bytes()
+        let response_bytes = read_bounded_provider_response(response)
             .await
-            .map_err(|_| "连接测试响应读取失败，请重试。".to_owned())?;
-        if response_bytes.len() > MAX_PROVIDER_RESPONSE_BYTES {
-            return Err("连接测试返回的数据过大，已停止处理。".to_owned());
-        }
+            .map_err(|error| match error {
+                BoundedProviderResponseError::TooLarge => {
+                    "连接测试返回的数据过大，已停止处理。".to_owned()
+                }
+                BoundedProviderResponseError::Read(_) => {
+                    "连接测试响应读取失败，请重试。".to_owned()
+                }
+            })?;
         if !status.is_success() {
             diagnostics::error(
                 "ai_connection_test_failed",
@@ -6053,34 +6075,42 @@ impl AiProvider {
         let result = request.send().await;
         profile.latency_ms = Some(started.elapsed().as_millis().min(u64::MAX as u128) as u64);
         let (support, outcome, error_kind, output_shape) = match result {
-            Ok(response) if response.status().is_success() => match response.bytes().await {
-                Ok(bytes) => {
-                    let output_shape = capability_probe_output_shape(self.protocol, &bytes);
-                    if output_shape == "valid" {
-                        (
-                            CapabilitySupport::Supported,
-                            "structured_output_supported",
-                            None,
-                            output_shape,
-                        )
-                    } else {
-                        (
-                            CapabilitySupport::Unstable,
-                            "structured_output_not_enforced",
-                            Some(DiagnosticErrorKind::Serialization),
-                            output_shape,
-                        )
+            Ok(response) if response.status().is_success() => {
+                match read_bounded_provider_response(response).await {
+                    Ok(bytes) => {
+                        let output_shape = capability_probe_output_shape(self.protocol, &bytes);
+                        if output_shape == "valid" {
+                            (
+                                CapabilitySupport::Supported,
+                                "structured_output_supported",
+                                None,
+                                output_shape,
+                            )
+                        } else {
+                            (
+                                CapabilitySupport::Unstable,
+                                "structured_output_not_enforced",
+                                Some(DiagnosticErrorKind::Serialization),
+                                output_shape,
+                            )
+                        }
                     }
+                    Err(BoundedProviderResponseError::TooLarge) => (
+                        CapabilitySupport::Unstable,
+                        "structured_output_not_enforced",
+                        Some(DiagnosticErrorKind::Runtime),
+                        "response_too_large",
+                    ),
+                    Err(BoundedProviderResponseError::Read(_)) => (
+                        CapabilitySupport::Unstable,
+                        "structured_output_not_enforced",
+                        Some(DiagnosticErrorKind::Serialization),
+                        "response_read_failed",
+                    ),
                 }
-                Err(_) => (
-                    CapabilitySupport::Unstable,
-                    "structured_output_not_enforced",
-                    Some(DiagnosticErrorKind::Serialization),
-                    "response_read_failed",
-                ),
-            },
+            }
             Ok(response) if matches!(response.status().as_u16(), 400 | 404 | 405 | 415 | 422) => {
-                let _ = response.bytes().await;
+                let _ = read_bounded_provider_response(response).await;
                 (
                     CapabilitySupport::Unsupported,
                     "structured_output_unsupported",
@@ -6089,7 +6119,7 @@ impl AiProvider {
                 )
             }
             Ok(response) => {
-                let _ = response.bytes().await;
+                let _ = read_bounded_provider_response(response).await;
                 (
                     CapabilitySupport::Unstable,
                     "structured_output_inconclusive",
@@ -6513,6 +6543,46 @@ enum ProviderResponseReadFailure {
     Decode,
     Body,
     Other,
+}
+
+#[derive(Debug)]
+enum BoundedProviderResponseError {
+    TooLarge,
+    Read(reqwest::Error),
+}
+
+fn append_bounded_provider_chunk(
+    bytes: &mut Vec<u8>,
+    chunk: &[u8],
+    max_bytes: usize,
+) -> Result<(), BoundedProviderResponseError> {
+    if chunk.len() > max_bytes.saturating_sub(bytes.len()) {
+        return Err(BoundedProviderResponseError::TooLarge);
+    }
+    bytes.extend_from_slice(chunk);
+    Ok(())
+}
+
+async fn read_bounded_provider_response(
+    mut response: Response,
+) -> Result<Vec<u8>, BoundedProviderResponseError> {
+    let content_length = response.content_length();
+    if content_length.is_some_and(|length| length > MAX_PROVIDER_RESPONSE_BYTES as u64) {
+        return Err(BoundedProviderResponseError::TooLarge);
+    }
+    let capacity = content_length
+        .and_then(|length| usize::try_from(length).ok())
+        .unwrap_or_default()
+        .min(MAX_PROVIDER_RESPONSE_BYTES);
+    let mut bytes = Vec::with_capacity(capacity);
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(BoundedProviderResponseError::Read)?
+    {
+        append_bounded_provider_chunk(&mut bytes, &chunk, MAX_PROVIDER_RESPONSE_BYTES)?;
+    }
+    Ok(bytes)
 }
 
 impl ProviderResponseReadFailure {
@@ -13548,15 +13618,16 @@ mod tests {
     use super::{
         AI_TRANSLATION_SUBJECT_CONTEXT_MAX_BYTES, AI_TRANSLATION_SUBJECT_PART_ID,
         AiExecutionContext, AiMode, AiProvider, AiRuntime, AiStore, AiTranslationFormat,
-        AiTranslationPartRequest, AiTranslationRequest, AuthScheme, DiscoveredModel,
-        DraftWriteReadState, EmptyToolArguments, ModelContextProfile, OptimizationCompletionIssue,
-        OptimizationDecision, OptimizationReadState, PROTOCOL_SELECTION_AUTO, ProviderProtocol,
-        ProviderResponseReadFailure, ProviderTrace, ReplaceDraftBodyArguments,
-        SearchContactsArguments, StoredAiConfig, StoredAiProviderInstance, StoredHistoryMessage,
-        ToolArgumentFailureTracker, ToolFailure, ToolPreparationTracker, TranslationBatchOutcome,
-        TranslationOutputMode, TranslationUnitRequest, WorkingDraft, ZeroToolAuditDraftState,
-        ZeroToolAuditInput, ZeroToolAuditTool, ZeroToolAuditVerdict, anthropic_messages,
-        api_context_window_tokens, append_endpoint, apply_translation_units,
+        AiTranslationPartRequest, AiTranslationRequest, AuthScheme, BoundedProviderResponseError,
+        DiscoveredModel, DraftWriteReadState, EmptyToolArguments, ModelContextProfile,
+        OptimizationCompletionIssue, OptimizationDecision, OptimizationReadState,
+        PROTOCOL_SELECTION_AUTO, ProviderProtocol, ProviderResponseReadFailure, ProviderTrace,
+        ReplaceDraftBodyArguments, SearchContactsArguments, StoredAiConfig,
+        StoredAiProviderInstance, StoredHistoryMessage, ToolArgumentFailureTracker, ToolFailure,
+        ToolPreparationTracker, TranslationBatchOutcome, TranslationOutputMode,
+        TranslationUnitRequest, WorkingDraft, ZeroToolAuditDraftState, ZeroToolAuditInput,
+        ZeroToolAuditTool, ZeroToolAuditVerdict, anthropic_messages, api_context_window_tokens,
+        append_bounded_provider_chunk, append_endpoint, apply_translation_units,
         assistant_tool_message, collect_translation_units, context_usage_for_history,
         default_config, default_translation_language, disable_parallel_tool_calls,
         enforce_serial_tool_calls, explicit_addresses, final_envelope_output_shape,
@@ -13579,6 +13650,18 @@ mod tests {
         validate_base_url, validate_translation_request, zero_tool_audit_messages,
         zero_tool_retry_prompt,
     };
+
+    #[test]
+    fn bounded_provider_chunks_reject_overflow_before_allocation() {
+        let mut bytes = vec![b'a'; 7];
+        append_bounded_provider_chunk(&mut bytes, b"b", 8).expect("exact response bound");
+        assert_eq!(bytes.len(), 8);
+
+        let error =
+            append_bounded_provider_chunk(&mut bytes, b"c", 8).expect_err("response overflow");
+        assert!(matches!(error, BoundedProviderResponseError::TooLarge));
+        assert_eq!(bytes, vec![b'a', b'a', b'a', b'a', b'a', b'a', b'a', b'b']);
+    }
 
     #[test]
     fn api_context_window_parser_accepts_common_fields_and_rejects_unsafe_bounds() {

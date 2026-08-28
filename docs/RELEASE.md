@@ -335,6 +335,16 @@ usage scenario before changing visible behavior or interaction.
   [`web/src-tauri/src/desktop/mod.rs`](../web/src-tauri/src/desktop/mod.rs), plus
   account removal in [`web/src-tauri/src/lib.rs`](../web/src-tauri/src/lib.rs).
 
+- [x] **AI-01 — Enforce provider response limits before allocation.**
+  Non-streaming completion, model-list, compaction, connection-test, and
+  capability-probe paths previously collected the complete HTTP body before
+  applying the 2 MiB limit. **Implemented and verified.** One shared reader now
+  rejects oversized `Content-Length` values up front and checks every decoded
+  chunk before extending its buffer; streaming and non-streaming paths therefore
+  enforce the same hard response bound. Unit coverage proves that an overflowing
+  chunk leaves the bounded buffer unchanged. Evidence: provider response reading
+  and protocol adapters in [`web/src-tauri/src/ai.rs`](../web/src-tauri/src/ai.rs).
+
 ### P1 — architecture and scaling risks
 
 - [ ] **DRAFT-01 — Avoid downloading every complete remote draft on each
