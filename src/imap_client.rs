@@ -253,10 +253,10 @@ impl FixedFlagMutation {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct RemoteDraftSnapshot {
+pub(crate) struct RemoteDraftIndex {
     pub mailbox: String,
     pub uid_validity: Option<u32>,
-    pub messages: Vec<RemoteMessage>,
+    pub uids: Vec<u32>,
 }
 
 pub(crate) struct ImapConnection {
@@ -1287,13 +1287,13 @@ impl ImapConnection {
             .collect()
     }
 
-    /// Fetch all drafts from the selected Drafts mailbox. Draft synchronization
-    /// needs full RFC822 data because another client may have created the draft
-    /// without Mine Mail's private identity headers.
-    pub async fn fetch_draft_snapshot(
+    /// Select the Drafts mailbox and return only its stable UID index. Callers
+    /// decide which immutable IMAP objects are already represented by local
+    /// state before requesting any complete RFC822 payloads.
+    pub async fn fetch_draft_index(
         &mut self,
         mailbox_override: Option<&str>,
-    ) -> Result<RemoteDraftSnapshot> {
+    ) -> Result<RemoteDraftIndex> {
         let mailbox = match mailbox_override {
             Some(mailbox) => mailbox.to_owned(),
             None => self.discover_drafts_mailbox().await?,
@@ -1314,22 +1314,42 @@ impl ImapConnection {
             .collect();
         uids.sort_unstable();
 
+        Ok(RemoteDraftIndex {
+            mailbox,
+            uid_validity: selected.uid_validity,
+            uids,
+        })
+    }
+
+    /// Download only the draft UIDs selected by reconciliation. A missing
+    /// response aborts the pass so a concurrent remote deletion can never be
+    /// mistaken for a confirmed empty or complete snapshot.
+    pub async fn fetch_draft_messages(&mut self, uids: &[u32]) -> Result<Vec<RemoteMessage>> {
+        if uids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let requested: BTreeSet<u32> = uids.iter().copied().collect();
+        if requested.len() != uids.len() || requested.contains(&0) {
+            return Err(MailError::Validation(
+                "draft body fetch UIDs must be unique and positive".to_owned(),
+            ));
+        }
         let mut messages = Vec::with_capacity(uids.len());
         for batch in uids.chunks(DRAFT_FETCH_BATCH_SIZE) {
             messages.extend(
-                self.fetch_messages(
-                    batch,
-                    "(UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[])",
-                    true,
-                )
-                .await?,
+                self.fetch_messages(batch, draft_full_fetch_query(), true)
+                    .await?,
             );
         }
-        Ok(RemoteDraftSnapshot {
-            mailbox,
-            uid_validity: selected.uid_validity,
-            messages,
-        })
+        let returned: BTreeSet<u32> = messages.iter().map(|message| message.uid).collect();
+        if returned != requested || returned.len() != messages.len() {
+            return Err(MailError::Imap(
+                "the server did not return the complete requested draft set; cached drafts were preserved"
+                    .to_owned(),
+            ));
+        }
+        messages.sort_unstable_by_key(|message| message.uid);
+        Ok(messages)
     }
 
     /// Append the new canonical revision before retiring old copies. If the
@@ -1477,6 +1497,10 @@ fn summary_fetch_query(include_gmail_message_id: bool) -> String {
     format!(
         "(UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[]<0.{SUMMARY_PREVIEW_BYTES}>{gmail_attribute})"
     )
+}
+
+fn draft_full_fetch_query() -> &'static str {
+    "(UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[])"
 }
 
 fn message_structure_fetch_query() -> &'static str {
@@ -1882,8 +1906,9 @@ mod tests {
         CreatableMailboxRole, DeleteFinalization, FixedFlagMutation, HISTORY_UID_SEARCH_WINDOW,
         MAX_HISTORY_PAGE_SIZE, MailboxMessageScope, MessageMoveMethod, SUMMARY_PREVIEW_BYTES,
         UidSearchWindow, capability_atom_matches, choose_delete_finalization,
-        choose_message_move_method, classify_remote_mailbox, compress_uid_set, ensure_flag_state,
-        finish_older_uid_search, mailbox_allows_deleted_updates, mailbox_allows_flagged_updates,
+        choose_message_move_method, classify_remote_mailbox, compress_uid_set,
+        draft_full_fetch_query, ensure_flag_state, finish_older_uid_search,
+        mailbox_allows_deleted_updates, mailbox_allows_flagged_updates,
         mailbox_allows_seen_updates, message_parts_fetch_query_with_limit,
         message_structure_fetch_query, older_uid_search_window, required_uid_set,
         summary_fetch_query, validate_history_page_size, validated_mailbox_name,
@@ -1898,6 +1923,15 @@ mod tests {
         assert!(!query.contains("BODY[]"));
         assert!(!query.contains("X-GM-MSGID"));
         assert!(summary_fetch_query(true).contains("X-GM-MSGID"));
+    }
+
+    #[test]
+    fn complete_draft_fetch_is_explicit_and_does_not_mark_seen() {
+        let query = draft_full_fetch_query();
+
+        assert_eq!(query, "(UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[])");
+        assert!(query.contains("BODY.PEEK[]"));
+        assert!(!query.contains("BODY[]"));
     }
 
     #[test]

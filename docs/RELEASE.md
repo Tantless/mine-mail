@@ -347,17 +347,24 @@ usage scenario before changing visible behavior or interaction.
 
 ### P1 — architecture and scaling risks
 
-- [ ] **DRAFT-01 — Avoid downloading every complete remote draft on each
-  periodic reconciliation.** The five-minute draft cycle searches every
-  undeleted UID and fetches `BODY.PEEK[]` for every draft, including attachment
-  bytes, even when nothing changed. Close only after unchanged drafts have a
-  bounded metadata-only cost and new or externally changed MIME drafts still
-  import completely with the existing identity and conflict guarantees.
-  Evidence: `DRAFT_SYNC_INTERVAL` and draft scheduling in
-  [`web/src-tauri/src/desktop/mod.rs`](../web/src-tauri/src/desktop/mod.rs),
-  `fetch_draft_snapshot` in
-  [`src/imap_client.rs`](../src/imap_client.rs), and
-  `sync_drafts_with_progress` in [`src/backend.rs`](../src/backend.rs).
+- [x] **DRAFT-01 — Avoid downloading every complete remote draft on each
+  periodic reconciliation.** The five-minute draft cycle previously searched
+  every undeleted UID and fetched `BODY.PEEK[]` for every draft, including
+  attachment bytes, even when nothing changed. **Implemented and verified.** A
+  pass now selects the mailbox and reads its UID index first. Within a known,
+  non-null UIDVALIDITY epoch, an unchanged UID reuses the exact locally cached
+  remote object; an isolated old baseline for a locally edited or deleted draft
+  is reconciled from its immutable UID identity. New, unmapped, ambiguous,
+  missing-epoch, divergent sent, and otherwise uncertain objects still download
+  complete RFC822 data. If a new object shares a locally edited draft's stable
+  ID, the old baseline is fetched lazily before the existing fork/conflict logic
+  runs. Requested full-body batches must be returned completely or the pass
+  fails while preserving cached drafts. Pure planning and reconciliation tests
+  cover clean reuse, dirty baselines, uncertain fallbacks, duplicate mappings,
+  and unchanged push/in-sync classification; the existing draft suite continues
+  to cover MIME import and version safety. Evidence: UID indexing and selective
+  body fetches in [`src/imap_client.rs`](../src/imap_client.rs), and body planning
+  plus reconciliation in [`src/backend.rs`](../src/backend.rs).
 
 - [ ] **PREFETCH-01 — Scope body prefetch to the visible or explicitly likely
   mailbox.** Startup loads every available role for every inactive account. Each

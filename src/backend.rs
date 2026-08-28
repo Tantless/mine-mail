@@ -396,6 +396,13 @@ struct RemoteDraftCandidate {
     updated_at: String,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct RemoteDraftBodyPlan {
+    reuse_current: HashMap<u32, String>,
+    known_baselines: HashMap<u32, String>,
+    fetch_uids: Vec<u32>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ConfirmedDraftSnapshot {
     id: String,
@@ -6553,16 +6560,31 @@ impl MailBackend {
         F: FnMut(SyncBatchProgress) + Send,
     {
         let _guard = self.draft_imap_gate.lock().await;
+        let mut local_records: HashMap<String, DraftRecord> = self
+            .repository
+            .list_draft_records(&self.config.account_id)?
+            .into_iter()
+            .map(|record| (record.draft.id.clone(), record))
+            .collect();
         let mut connection = ImapConnection::connect(&self.config).await?;
-        let snapshot = connection.fetch_draft_snapshot(mailbox_override).await?;
+        let index = connection.fetch_draft_index(mailbox_override).await?;
         let mut report = DraftSyncReport {
-            mailbox: snapshot.mailbox.clone(),
+            mailbox: index.mailbox.clone(),
             ..DraftSyncReport::default()
         };
 
+        let body_plan = plan_remote_draft_bodies(
+            &local_records,
+            &index.mailbox,
+            index.uid_validity,
+            &index.uids,
+        );
         let mut remote_groups: HashMap<String, Vec<RemoteDraftCandidate>> = HashMap::new();
-        for remote in snapshot.messages {
-            match remote_draft_candidate(remote, snapshot.uid_validity) {
+        for remote in connection
+            .fetch_draft_messages(&body_plan.fetch_uids)
+            .await?
+        {
+            match remote_draft_candidate(remote, index.uid_validity) {
                 Ok(candidate) => remote_groups
                     .entry(candidate.id.clone())
                     .or_default()
@@ -6570,13 +6592,62 @@ impl MailBackend {
                 Err(_) => report.skipped += 1,
             }
         }
+        for (uid, id) in &body_plan.reuse_current {
+            let local = local_records
+                .get(id)
+                .expect("body plan references an existing local draft");
+            let candidate = remote_candidate_from_cached_record(
+                local,
+                *uid,
+                index.uid_validity,
+                local.revision,
+            );
+            remote_groups
+                .entry(candidate.id.clone())
+                .or_default()
+                .push(candidate);
+        }
 
-        let mut local_records: HashMap<String, DraftRecord> = self
-            .repository
-            .list_draft_records(&self.config.account_id)?
-            .into_iter()
-            .map(|record| (record.draft.id.clone(), record))
-            .collect();
+        // A locally edited draft normally needs no copy of its immutable old
+        // remote baseline. If a newly fetched object carries the same stable
+        // draft ID, however, the old bytes may need fork preservation, so fetch
+        // that baseline before entering the existing duplicate/conflict logic.
+        let colliding_baseline_uids = body_plan
+            .known_baselines
+            .iter()
+            .filter_map(|(uid, id)| remote_groups.contains_key(id).then_some(*uid))
+            .collect::<Vec<_>>();
+        for remote in connection
+            .fetch_draft_messages(&colliding_baseline_uids)
+            .await?
+        {
+            match remote_draft_candidate(remote, index.uid_validity) {
+                Ok(candidate) => remote_groups
+                    .entry(candidate.id.clone())
+                    .or_default()
+                    .push(candidate),
+                Err(_) => report.skipped += 1,
+            }
+        }
+        let colliding_baseline_uids: HashSet<u32> = colliding_baseline_uids.into_iter().collect();
+        for (uid, id) in &body_plan.known_baselines {
+            if colliding_baseline_uids.contains(uid) {
+                continue;
+            }
+            let local = local_records
+                .get(id)
+                .expect("body plan references an existing local baseline");
+            let candidate = remote_candidate_from_cached_record(
+                local,
+                *uid,
+                index.uid_validity,
+                local.synced_revision,
+            );
+            remote_groups
+                .entry(candidate.id.clone())
+                .or_default()
+                .push(candidate);
+        }
         let total = remote_groups
             .keys()
             .chain(local_records.keys())
@@ -6648,12 +6719,8 @@ impl MailBackend {
             safe_replacement_uids.extend(cleanup_uids.iter().copied());
 
             let Some(local) = local else {
-                let record = self.record_from_remote(
-                    &canonical,
-                    None,
-                    &snapshot.mailbox,
-                    snapshot.uid_validity,
-                )?;
+                let record =
+                    self.record_from_remote(&canonical, None, &index.mailbox, index.uid_validity)?;
                 if self.repository.insert_draft_if_absent(&record)? {
                     report.pulled += 1;
                     report.deleted_remote += connection.delete_draft_uids(&cleanup_uids).await?;
@@ -6670,9 +6737,9 @@ impl MailBackend {
             if reconciliation == DraftReconciliation::InSync && !local.is_deleted {
                 if self.repository.mark_draft_record_synced_if_unchanged(
                     &local,
-                    &snapshot.mailbox,
+                    &index.mailbox,
                     Some(canonical.uid),
-                    snapshot.uid_validity,
+                    index.uid_validity,
                 )? {
                     report.deleted_remote += connection.delete_draft_uids(&cleanup_uids).await?;
                 } else {
@@ -6690,8 +6757,8 @@ impl MailBackend {
                     let record = self.record_from_remote(
                         &canonical,
                         Some(&local),
-                        &snapshot.mailbox,
-                        snapshot.uid_validity,
+                        &index.mailbox,
+                        index.uid_validity,
                     )?;
                     if self
                         .repository
@@ -6721,8 +6788,8 @@ impl MailBackend {
                     let record = self.record_from_remote(
                         &canonical,
                         Some(&local),
-                        &snapshot.mailbox,
-                        snapshot.uid_validity,
+                        &index.mailbox,
+                        index.uid_validity,
                     )?;
                     let conflict_copy = self.conflict_copy_record(&local)?;
                     if self.repository.replace_draft_if_unchanged(
@@ -6742,8 +6809,8 @@ impl MailBackend {
                     let record = self.record_from_remote(
                         &canonical,
                         Some(&local),
-                        &snapshot.mailbox,
-                        snapshot.uid_validity,
+                        &index.mailbox,
+                        index.uid_validity,
                     )?;
                     if self
                         .repository
@@ -6759,8 +6826,8 @@ impl MailBackend {
                 DraftReconciliation::PushLocal => {
                     self.push_draft_record(
                         &mut connection,
-                        &snapshot.mailbox,
-                        snapshot.uid_validity,
+                        &index.mailbox,
+                        index.uid_validity,
                         &local,
                         &safe_replacement_uids,
                         &mut report,
@@ -6770,9 +6837,9 @@ impl MailBackend {
                 DraftReconciliation::InSync => {
                     if self.repository.mark_draft_record_synced_if_unchanged(
                         &local,
-                        &snapshot.mailbox,
+                        &index.mailbox,
                         Some(canonical.uid),
-                        snapshot.uid_validity,
+                        index.uid_validity,
                     )? {
                         report.deleted_remote +=
                             connection.delete_draft_uids(&cleanup_uids).await?;
@@ -6798,7 +6865,7 @@ impl MailBackend {
             }
 
             let previously_remote = record.synced_revision > 0
-                || record.draft.remote_mailbox.as_deref() == Some(snapshot.mailbox.as_str());
+                || record.draft.remote_mailbox.as_deref() == Some(index.mailbox.as_str());
             let local_changed = record.revision > record.synced_revision;
             if previously_remote && !local_changed {
                 if self.repository.delete_draft_if_unchanged(&record)? {
@@ -6809,8 +6876,8 @@ impl MailBackend {
             } else {
                 self.push_draft_record(
                     &mut connection,
-                    &snapshot.mailbox,
-                    snapshot.uid_validity,
+                    &index.mailbox,
+                    index.uid_validity,
                     &record,
                     &[],
                     &mut report,
@@ -7976,6 +8043,81 @@ fn mailbox_hint_changed(previous: MailboxHint, current: MailboxHint) -> bool {
         || previous.uid_validity != current.uid_validity
 }
 
+fn plan_remote_draft_bodies(
+    local_records: &HashMap<String, DraftRecord>,
+    mailbox: &str,
+    uid_validity: Option<u32>,
+    remote_uids: &[u32],
+) -> RemoteDraftBodyPlan {
+    let Some(uid_validity) = uid_validity else {
+        return RemoteDraftBodyPlan {
+            fetch_uids: remote_uids.to_vec(),
+            ..RemoteDraftBodyPlan::default()
+        };
+    };
+    let remote_uid_set: HashSet<u32> = remote_uids.iter().copied().collect();
+    let mut local_ids_by_uid: HashMap<u32, Vec<&str>> = HashMap::new();
+    for record in local_records.values() {
+        let Some(uid) = record.draft.remote_uid else {
+            continue;
+        };
+        if remote_uid_set.contains(&uid)
+            && record.draft.remote_mailbox.as_deref() == Some(mailbox)
+            && record.remote_uid_validity == Some(uid_validity)
+            && record.synced_revision > 0
+        {
+            local_ids_by_uid
+                .entry(uid)
+                .or_default()
+                .push(record.draft.id.as_str());
+        }
+    }
+
+    let mut plan = RemoteDraftBodyPlan::default();
+    for uid in remote_uids {
+        let Some(ids) = local_ids_by_uid.get(uid).filter(|ids| ids.len() == 1) else {
+            plan.fetch_uids.push(*uid);
+            continue;
+        };
+        let id = ids[0];
+        let record = local_records
+            .get(id)
+            .expect("planned draft identity comes from the local map");
+        if record.revision == record.synced_revision && !record.draft.raw_rfc822.is_empty() {
+            plan.reuse_current.insert(*uid, id.to_owned());
+        } else if record.revision > record.synced_revision
+            && record.draft.status != "sent"
+            && record.draft.status != "conflict"
+        {
+            // An IMAP UID is immutable within one UIDVALIDITY epoch. The old
+            // mapped object is therefore the known synchronized baseline even
+            // though SQLite now stores only the newer local draft bytes.
+            plan.known_baselines.insert(*uid, id.to_owned());
+        } else {
+            plan.fetch_uids.push(*uid);
+        }
+    }
+    plan
+}
+
+fn remote_candidate_from_cached_record(
+    local: &DraftRecord,
+    uid: u32,
+    uid_validity: Option<u32>,
+    revision: u64,
+) -> RemoteDraftCandidate {
+    RemoteDraftCandidate {
+        id: local.draft.id.clone(),
+        revision,
+        uid,
+        uid_validity,
+        has_unsupported_content: local.draft.has_unsupported_content,
+        request: local.draft.compose_request(),
+        raw_rfc822: local.draft.raw_rfc822.clone(),
+        updated_at: local.draft.updated_at.clone(),
+    }
+}
+
 fn remote_candidates_equivalent(left: &RemoteDraftCandidate, right: &RemoteDraftCandidate) -> bool {
     left.revision == right.revision
         && left.request == right.request
@@ -8124,7 +8266,7 @@ fn now() -> String {
 #[cfg(test)]
 mod tests {
     use std::{
-        collections::HashSet,
+        collections::{HashMap, HashSet},
         fs, io,
         path::{Path, PathBuf},
         sync::{Arc, Barrier},
@@ -8145,8 +8287,9 @@ mod tests {
         mailbox_hint_changed, mailbox_snapshot_has_usable_epoch,
         mailbox_snapshot_requires_confirmation, mailbox_snapshots_confirm_same_membership,
         newest_uids_by_internal_date, next_missing_history_bound, normalized_message_page_size,
-        remote_attachment_listing, remote_candidates_equivalent, remote_draft_candidate,
-        selected_remote_body_paths, should_continue_empty_history_scan, validate_compose_request,
+        plan_remote_draft_bodies, remote_attachment_listing, remote_candidate_from_cached_record,
+        remote_candidates_equivalent, remote_draft_candidate, selected_remote_body_paths,
+        should_continue_empty_history_scan, validate_compose_request,
         validate_delivery_unknown_attempt, validate_manual_retry,
     };
     use crate::{
@@ -10854,6 +10997,87 @@ mod tests {
             raw_rfc822: Vec::new(),
             updated_at: updated_at.to_owned(),
         }
+    }
+
+    #[test]
+    fn draft_body_plan_reuses_unchanged_uids_and_fetches_uncertain_objects() {
+        let mut clean = local_record("clean", 1, 1, "2026-07-14T00:00:01Z");
+        clean.draft.id = "clean".to_owned();
+        clean.draft.remote_uid = Some(10);
+        clean.draft.raw_rfc822 = b"clean remote bytes".to_vec();
+        let mut dirty = local_record("dirty", 2, 1, "2026-07-14T00:00:02Z");
+        dirty.draft.id = "dirty".to_owned();
+        dirty.draft.remote_uid = Some(11);
+        dirty.draft.raw_rfc822 = b"new local bytes".to_vec();
+        let mut sent = local_record("sent", 2, 1, "2026-07-14T00:00:03Z");
+        sent.draft.id = "sent".to_owned();
+        sent.draft.remote_uid = Some(12);
+        sent.draft.status = "sent".to_owned();
+        sent.draft.raw_rfc822 = b"sent local bytes".to_vec();
+        let mut wrong_epoch = local_record("wrong epoch", 1, 1, "2026-07-14T00:00:04Z");
+        wrong_epoch.draft.id = "wrong-epoch".to_owned();
+        wrong_epoch.draft.remote_uid = Some(13);
+        wrong_epoch.remote_uid_validity = Some(98);
+        wrong_epoch.draft.raw_rfc822 = b"wrong epoch bytes".to_vec();
+        let records = [clean, dirty, sent, wrong_epoch]
+            .into_iter()
+            .map(|record| (record.draft.id.clone(), record))
+            .collect::<HashMap<_, _>>();
+
+        let plan = plan_remote_draft_bodies(&records, "Drafts", Some(99), &[10, 11, 12, 13, 14]);
+
+        assert_eq!(
+            plan.reuse_current.get(&10).map(String::as_str),
+            Some("clean")
+        );
+        assert_eq!(
+            plan.known_baselines.get(&11).map(String::as_str),
+            Some("dirty")
+        );
+        assert_eq!(plan.fetch_uids, [12, 13, 14]);
+    }
+
+    #[test]
+    fn draft_body_plan_fetches_all_without_a_trustworthy_uid_epoch() {
+        let mut clean = local_record("clean", 1, 1, "2026-07-14T00:00:01Z");
+        clean.draft.raw_rfc822 = b"clean remote bytes".to_vec();
+        let records = HashMap::from([(clean.draft.id.clone(), clean)]);
+
+        let missing_epoch = plan_remote_draft_bodies(&records, "Drafts", None, &[10, 11]);
+        assert!(missing_epoch.reuse_current.is_empty());
+        assert!(missing_epoch.known_baselines.is_empty());
+        assert_eq!(missing_epoch.fetch_uids, [10, 11]);
+
+        let mut duplicate = records["draft-1"].clone();
+        duplicate.draft.id = "duplicate".to_owned();
+        let records = HashMap::from([
+            ("draft-1".to_owned(), records["draft-1"].clone()),
+            (duplicate.draft.id.clone(), duplicate),
+        ]);
+        let ambiguous = plan_remote_draft_bodies(&records, "Drafts", Some(99), &[10]);
+        assert_eq!(ambiguous.fetch_uids, [10]);
+    }
+
+    #[test]
+    fn cached_draft_candidates_preserve_existing_reconciliation_results() {
+        let mut clean = local_record("clean", 1, 1, "2026-07-14T00:00:01Z");
+        clean.draft.raw_rfc822 = b"clean remote bytes".to_vec();
+        let current = remote_candidate_from_cached_record(&clean, 10, Some(99), clean.revision);
+        assert_eq!(
+            classify_draft_reconciliation(&clean, &current),
+            DraftReconciliation::InSync
+        );
+
+        let mut dirty = clean.clone();
+        dirty.revision = 2;
+        dirty.draft.subject = "local edit".to_owned();
+        dirty.draft.raw_rfc822 = b"new local bytes".to_vec();
+        let baseline =
+            remote_candidate_from_cached_record(&dirty, 10, Some(99), dirty.synced_revision);
+        assert_eq!(
+            classify_draft_reconciliation(&dirty, &baseline),
+            DraftReconciliation::PushLocal
+        );
     }
 
     #[test]
