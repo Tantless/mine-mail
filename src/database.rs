@@ -40,10 +40,16 @@ const MESSAGE_COLUMNS: &str = "id, account_id, mailbox, uid, message_id, in_repl
     references_json, subject, sender_json, to_json, cc_json, sent_at, internal_date, flags_json, \
     size_bytes, preview, body_text, body_html, attachment_names_json, body_fetched, raw_rfc822, \
     synced_at, bcc_json";
-// Inbox rows only need enough local body data to paint an immediate fallback.
-// The empty HTML sentinel preserves `body_html.is_some()` without reading the
-// potentially large HTML/RFC822 payload for every visible list item.
+// Mailbox summaries expose body availability without materializing cached body
+// payloads. The empty HTML sentinel preserves `body_html.is_some()` without
+// reading the potentially large HTML/RFC822 payload for every visible list item.
 const MESSAGE_SUMMARY_COLUMNS: &str = "id, account_id, mailbox, uid, message_id, in_reply_to_json, \
+    references_json, subject, sender_json, to_json, cc_json, sent_at, internal_date, flags_json, \
+    size_bytes, preview, NULL, CASE WHEN body_html IS NULL THEN NULL ELSE '' END, \
+    attachment_names_json, body_fetched, X'', synced_at, bcc_json";
+// Reply-history recovery needs cached plain text but still never needs complete
+// HTML or RFC822 payloads.
+const MESSAGE_TEXT_COLUMNS: &str = "id, account_id, mailbox, uid, message_id, in_reply_to_json, \
     references_json, subject, sender_json, to_json, cc_json, sent_at, internal_date, flags_json, \
     size_bytes, preview, body_text, CASE WHEN body_html IS NULL THEN NULL ELSE '' END, \
     attachment_names_json, body_fetched, X'', synced_at, bcc_json";
@@ -69,7 +75,7 @@ const OUTBOX_COLUMNS: &str = "id, account_id, draft_id, draft_revision, draft_lo
     recipient_groups_json";
 const ALIASED_MESSAGE_SUMMARY_COLUMNS: &str = "m.id, m.account_id, m.mailbox, m.uid, \
     m.message_id, m.in_reply_to_json, m.references_json, m.subject, m.sender_json, m.to_json, \
-    m.cc_json, m.sent_at, m.internal_date, m.flags_json, m.size_bytes, m.preview, m.body_text, \
+    m.cc_json, m.sent_at, m.internal_date, m.flags_json, m.size_bytes, m.preview, NULL, \
     CASE WHEN m.body_html IS NULL THEN NULL ELSE '' END, m.attachment_names_json, \
     m.body_fetched, X'', m.synced_at, m.bcc_json";
 const DEFAULT_MESSAGE_PAGE_SIZE: usize = 50;
@@ -3796,7 +3802,7 @@ impl Repository {
     ) -> Result<Option<InboxMessage>> {
         let connection = self.connection()?;
         let sql = format!(
-            "SELECT {MESSAGE_SUMMARY_COLUMNS} FROM messages
+            "SELECT {MESSAGE_TEXT_COLUMNS} FROM messages
              WHERE account_id = ?1
                AND lower(trim(message_id, '<> ')) = lower(trim(?2, '<> '))
              ORDER BY body_fetched DESC,
@@ -3817,7 +3823,7 @@ impl Repository {
     ) -> Result<Vec<InboxMessage>> {
         let connection = self.connection()?;
         let sql = format!(
-            "SELECT {MESSAGE_SUMMARY_COLUMNS} FROM messages
+            "SELECT {MESSAGE_TEXT_COLUMNS} FROM messages
              WHERE account_id = ?1 AND id <> ?2 AND body_text IS NOT NULL
              ORDER BY COALESCE(internal_date, sent_at, synced_at) DESC, uid DESC
              LIMIT ?3"
@@ -13935,10 +13941,19 @@ mod tests {
             .pop()
             .expect("message");
 
-        assert_eq!(summary.body_text.as_deref(), Some("Full body"));
+        assert_eq!(summary.body_text, None);
         assert_eq!(summary.body_html.as_deref(), Some(""));
         assert!(summary.raw_rfc822.is_empty());
         assert!(summary.body_fetched);
+
+        let page = repository
+            .list_mailbox_page(&account.account_id, MailboxRole::Inbox, None, 10, None)
+            .expect("mailbox summary page");
+        let page_summary = &page.items[0].message;
+        assert_eq!(page_summary.body_text, None);
+        assert_eq!(page_summary.body_html.as_deref(), Some(""));
+        assert!(page_summary.raw_rfc822.is_empty());
+        assert!(page_summary.body_fetched);
     }
 
     #[test]

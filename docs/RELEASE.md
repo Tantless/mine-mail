@@ -372,14 +372,17 @@ usage scenario before changing visible behavior or interaction.
   [`web/src-tauri/src/account.rs`](../web/src-tauri/src/account.rs), and
   `MailBackend::open` in [`src/backend.rs`](../src/backend.rs).
 
-- [ ] **DATA-03 — Keep complete cached bodies out of mailbox-summary result
+- [x] **DATA-03 — Keep complete cached bodies out of mailbox-summary result
   projections.** `MESSAGE_SUMMARY_COLUMNS` and its aliased form select full
   `body_text`, although `MessageSummaryDto` deliberately does not serialize a
   body. Large cached plain bodies are therefore loaded and allocated during
-  ordinary page refreshes and then discarded. Close only after summary queries
-  retain body availability metadata and search behavior without materializing
-  full body content into list DTO construction. Evidence: summary column
-  constants and page candidate queries in
+  ordinary page refreshes and then discarded. **Implemented and verified.**
+  Mailbox list and page projections now substitute a null plain-body sentinel
+  while retaining the existing HTML-availability sentinel, attachment names,
+  `body_fetched`, preview, and search predicates. Reply-history recovery uses a
+  separate text-bearing projection so its cached-parent behavior is unchanged.
+  Repository tests cover both bounded summaries and reply-parent lookup.
+  Evidence: summary column constants and page candidate queries in
   [`src/database.rs`](../src/database.rs), and `MessageSummaryDto` in
   [`web/src-tauri/src/mailbox_api.rs`](../web/src-tauri/src/mailbox_api.rs).
 
