@@ -1,4 +1,4 @@
-use std::{future::Future, time::Instant};
+use std::{future::Future, sync::Arc, time::Instant};
 
 use mine_mail::{
     AttachmentMeta, AttachmentSaveErrorKind, AttachmentSaveStatus, ForwardPreparationErrorKind,
@@ -426,6 +426,39 @@ fn page_with_prefetch(
     page.into()
 }
 
+async fn read_local_mailbox_page(
+    local: Arc<MailBackend>,
+    account_id: String,
+    role: MailboxRole,
+    cursor: Option<MessagePageCursor>,
+    page_size: usize,
+    query: Option<String>,
+    flagged_only: bool,
+) -> CommandResult<MessagePage> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if flagged_only {
+            local.list_starred_mailbox_page(
+                &account_id,
+                role,
+                cursor.as_ref(),
+                page_size,
+                query.as_deref(),
+            )
+        } else {
+            local.list_mailbox_page(
+                &account_id,
+                role,
+                cursor.as_ref(),
+                page_size,
+                query.as_deref(),
+            )
+        }
+    })
+    .await
+    .map_err(|_| "The local mailbox read could not complete.".to_owned())?
+    .map_err(safe_mail_error)
+}
+
 #[tauri::command]
 pub(crate) fn get_mailbox_capabilities(
     backend: State<'_, BackendState>,
@@ -558,16 +591,16 @@ pub(crate) async fn list_mailbox_page(
         validate_page_size(page_size)?;
         let cursor = parse_cursor(cursor, false)?;
         let query = normalize_query(query)?;
-        let page = backend
-            .local_for(&account_id)?
-            .list_mailbox_page(
-                &account_id,
-                role,
-                cursor.as_ref(),
-                page_size,
-                query.as_deref(),
-            )
-            .map_err(safe_mail_error)?;
+        let page = read_local_mailbox_page(
+            backend.local_for(&account_id)?,
+            account_id.clone(),
+            role,
+            cursor,
+            page_size,
+            query,
+            false,
+        )
+        .await?;
         Ok(page_with_prefetch(&backend, &account_id, page))
     })
     .await
@@ -589,16 +622,16 @@ pub(crate) async fn load_older_mailbox_page(
         validate_page_size(page_size)?;
         let cursor = parse_cursor(Some(cursor), true)?.expect("required cursor was validated");
         let query = normalize_query(query)?;
-        let local = backend
-            .local_for(&account_id)?
-            .list_mailbox_page(
-                &account_id,
-                role,
-                Some(&cursor),
-                page_size,
-                query.as_deref(),
-            )
-            .map_err(safe_mail_error)?;
+        let local = read_local_mailbox_page(
+            backend.local_for(&account_id)?,
+            account_id.clone(),
+            role,
+            Some(cursor.clone()),
+            page_size,
+            query.clone(),
+            false,
+        )
+        .await?;
         if local.has_more_local
             || local.remote_history_state != RemoteHistoryState::MayHaveMore
             || query.is_some()
@@ -645,16 +678,16 @@ pub(crate) async fn list_starred_mailbox_page(
         validate_page_size(page_size)?;
         let cursor = parse_cursor(cursor, false)?;
         let query = normalize_query(query)?;
-        let page = backend
-            .local_for(&account_id)?
-            .list_starred_mailbox_page(
-                &account_id,
-                role,
-                cursor.as_ref(),
-                page_size,
-                query.as_deref(),
-            )
-            .map_err(safe_mail_error)?;
+        let page = read_local_mailbox_page(
+            backend.local_for(&account_id)?,
+            account_id.clone(),
+            role,
+            cursor,
+            page_size,
+            query,
+            true,
+        )
+        .await?;
         Ok(page_with_prefetch(&backend, &account_id, page))
     })
     .await
@@ -679,16 +712,16 @@ pub(crate) async fn load_older_starred_mailbox_page(
             validate_page_size(page_size)?;
             let cursor = parse_cursor(Some(cursor), true)?.expect("required cursor was validated");
             let query = normalize_query(query)?;
-            let local = backend
-                .local_for(&account_id)?
-                .list_starred_mailbox_page(
-                    &account_id,
-                    role,
-                    Some(&cursor),
-                    page_size,
-                    query.as_deref(),
-                )
-                .map_err(safe_mail_error)?;
+            let local = read_local_mailbox_page(
+                backend.local_for(&account_id)?,
+                account_id.clone(),
+                role,
+                Some(cursor.clone()),
+                page_size,
+                query.clone(),
+                true,
+            )
+            .await?;
             if local.has_more_local
                 || local.remote_history_state != RemoteHistoryState::MayHaveMore
                 || query.is_some()

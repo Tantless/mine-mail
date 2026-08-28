@@ -409,16 +409,22 @@ usage scenario before changing visible behavior or interaction.
   the desktop draft command in
   [`web/src-tauri/src/lib.rs`](../web/src-tauri/src/lib.rs).
 
-- [ ] **SEARCH-01 — Measure and bound local search over complete cached bodies.**
-  Search currently applies `lower(...) LIKE '%query%'` to several JSON/text
-  columns and full `body_text` with no full-text index. The cost can approach a
-  full scan for each debounced query, and Starred expands work across several
-  roles. Close after a representative large-mailbox fixture proves acceptable
-  latency and CPU use, or after the search index/query path is changed without
-  weakening the documented local-only search scope. Evidence: regular and
-  pending page candidate queries in
-  [`src/database.rs`](../src/database.rs) and mailbox search dispatch in
-  [`web/src/App.jsx`](../web/src/App.jsx).
+- [x] **SEARCH-01 — Bound local search over complete cached bodies.** Search
+  previously applied `lower(...) LIKE '%query%'` to every searchable text/JSON
+  column and full `body_text`, with no full-text index. **Implemented and
+  verified.** Schema v26 backfills an external-content FTS5 trigram index and
+  maintains it transactionally for inserts, updates, body eviction, and deletes.
+  Queries of three or more characters use a safely quoted trigram phrase;
+  one- and two-character queries retain the existing escaped `LIKE` behavior so
+  short and CJK searches do not silently disappear. The indexed columns remain
+  exactly subject, sender, To, Cc, preview, and cached plain body—never Bcc.
+  Mailbox and Starred local reads now run on the blocking pool instead of the
+  asynchronous command executor. Migration and behavior tests cover backfill,
+  query-plan index use, updates, deletion, literal punctuation, quoted input,
+  CJK queries, body matches, and Bcc exclusion. Evidence: schema migration and
+  page candidate queries in [`src/database.rs`](../src/database.rs), plus local
+  command isolation in
+  [`web/src-tauri/src/mailbox_api.rs`](../web/src-tauri/src/mailbox_api.rs).
 
 - [ ] **UI-01 — Profile long-session body retention and compose-time mail-list
   rendering before changing frontend behavior.** The confirmed body-retention

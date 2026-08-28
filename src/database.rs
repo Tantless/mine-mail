@@ -666,6 +666,7 @@ impl Repository {
         migrate_gmail_incremental_sync_v23(&connection)?;
         migrate_message_page_cursors_v24(&connection)?;
         migrate_contact_activity_v25(&connection)?;
+        migrate_message_search_v26(&connection)?;
         connection.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_drafts_remote_identity
                  ON drafts(account_id, remote_mailbox, remote_uid);
@@ -675,7 +676,7 @@ impl Repository {
              CREATE INDEX IF NOT EXISTS idx_messages_body_cache_lru
                  ON messages(account_id, body_last_accessed_at, id)
                  WHERE body_fetched = 1;
-             PRAGMA user_version = 25;",
+             PRAGMA user_version = 26;",
         )?;
         Ok(repository)
     }
@@ -3197,7 +3198,14 @@ impl Repository {
                 )
             })
             .transpose()?;
-        let search_pattern = query.as_deref().map(search_like_pattern);
+        let search_pattern = query
+            .as_deref()
+            .filter(|query| query.chars().count() < 3)
+            .map(search_like_pattern);
+        let search_match = query
+            .as_deref()
+            .filter(|query| query.chars().count() >= 3)
+            .map(search_fts_phrase);
         let fetch_limit = page_size.saturating_add(1);
         let mut candidates = query_regular_page_candidates(
             &connection,
@@ -3207,6 +3215,7 @@ impl Repository {
             state.uid_validity,
             decoded_cursor.as_ref(),
             search_pattern.as_deref(),
+            search_match.as_deref(),
             fetch_limit,
             flagged_only,
         )?;
@@ -3216,6 +3225,7 @@ impl Repository {
             role,
             decoded_cursor.as_ref(),
             search_pattern.as_deref(),
+            search_match.as_deref(),
             fetch_limit,
             flagged_only,
         )?);
@@ -7654,6 +7664,69 @@ fn migrate_contact_activity_v25(connection: &Connection) -> Result<()> {
     Ok(())
 }
 
+fn migrate_message_search_v26(connection: &Connection) -> Result<()> {
+    let schema_version: u32 =
+        connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    connection.execute_batch(
+        "CREATE VIRTUAL TABLE IF NOT EXISTS message_search_fts USING fts5(
+             subject,
+             sender_json,
+             to_json,
+             cc_json,
+             preview,
+             body_text,
+             content = 'messages',
+             content_rowid = 'id',
+             tokenize = 'trigram'
+         );
+         CREATE TRIGGER IF NOT EXISTS trg_message_search_insert
+         AFTER INSERT ON messages
+         BEGIN
+             INSERT INTO message_search_fts(
+                 rowid, subject, sender_json, to_json, cc_json, preview, body_text
+             ) VALUES (
+                 NEW.id, NEW.subject, NEW.sender_json, NEW.to_json, NEW.cc_json,
+                 NEW.preview, NEW.body_text
+             );
+         END;
+         CREATE TRIGGER IF NOT EXISTS trg_message_search_delete
+         AFTER DELETE ON messages
+         BEGIN
+             INSERT INTO message_search_fts(
+                 message_search_fts, rowid, subject, sender_json, to_json, cc_json,
+                 preview, body_text
+             ) VALUES (
+                 'delete', OLD.id, OLD.subject, OLD.sender_json, OLD.to_json, OLD.cc_json,
+                 OLD.preview, OLD.body_text
+             );
+         END;
+         CREATE TRIGGER IF NOT EXISTS trg_message_search_update
+         AFTER UPDATE OF subject, sender_json, to_json, cc_json, preview, body_text ON messages
+         BEGIN
+             INSERT INTO message_search_fts(
+                 message_search_fts, rowid, subject, sender_json, to_json, cc_json,
+                 preview, body_text
+             ) VALUES (
+                 'delete', OLD.id, OLD.subject, OLD.sender_json, OLD.to_json, OLD.cc_json,
+                 OLD.preview, OLD.body_text
+             );
+             INSERT INTO message_search_fts(
+                 rowid, subject, sender_json, to_json, cc_json, preview, body_text
+             ) VALUES (
+                 NEW.id, NEW.subject, NEW.sender_json, NEW.to_json, NEW.cc_json,
+                 NEW.preview, NEW.body_text
+             );
+         END;",
+    )?;
+    if schema_version < 26 {
+        connection.execute_batch(
+            "INSERT INTO message_search_fts(message_search_fts) VALUES ('rebuild');
+             INSERT INTO message_search_fts(message_search_fts) VALUES ('optimize');",
+        )?;
+    }
+    Ok(())
+}
+
 fn upsert_message_with_preview_state_on_connection(
     connection: &Connection,
     message: &InboxMessage,
@@ -8346,6 +8419,19 @@ fn search_like_pattern(query: &str) -> String {
     escaped
 }
 
+fn search_fts_phrase(query: &str) -> String {
+    let mut phrase = String::with_capacity(query.len().saturating_add(2));
+    phrase.push('"');
+    for character in query.chars() {
+        if character == '"' {
+            phrase.push('"');
+        }
+        phrase.push(character);
+    }
+    phrase.push('"');
+    phrase
+}
+
 fn stable_fingerprint(bytes: &[u8]) -> u64 {
     let mut hash = 0xcbf29ce484222325_u64;
     for byte in bytes {
@@ -8590,6 +8676,7 @@ fn query_regular_page_candidates(
     uid_validity: Option<u32>,
     cursor: Option<&MessageCursorPayload>,
     search_pattern: Option<&str>,
+    search_match: Option<&str>,
     limit: usize,
     flagged_only: bool,
 ) -> Result<Vec<PageCandidate>> {
@@ -8635,6 +8722,13 @@ fn query_regular_page_candidates(
                OR lower(COALESCE(m.body_text, '')) LIKE :search_pattern ESCAPE '\\'
            )
            AND (
+               :search_match IS NULL
+               OR m.id IN (
+                   SELECT rowid FROM message_search_fts
+                   WHERE message_search_fts MATCH :search_match
+               )
+           )
+           AND (
                :cursor_sort IS NULL
                OR COALESCE(m.internal_date, m.sent_at, m.synced_at) < :cursor_sort
                OR (
@@ -8656,6 +8750,7 @@ fn query_regular_page_candidates(
         ":mailbox": mailbox,
         ":uid_validity": uid_validity,
         ":search_pattern": search_pattern,
+        ":search_match": search_match,
         ":flagged_only": flagged_only,
         ":flagged_name": "\\Flagged",
         ":cursor_sort": cursor.and_then(|cursor| cursor.sort_at.as_deref()),
@@ -8689,6 +8784,7 @@ fn query_pending_page_candidates(
     role: MailboxRole,
     cursor: Option<&MessageCursorPayload>,
     search_pattern: Option<&str>,
+    search_match: Option<&str>,
     limit: usize,
     flagged_only: bool,
 ) -> Result<Vec<PageCandidate>> {
@@ -8740,6 +8836,13 @@ fn query_pending_page_candidates(
                OR lower(COALESCE(m.body_text, '')) LIKE :search_pattern ESCAPE '\\'
            )
            AND (
+               :search_match IS NULL
+               OR m.id IN (
+                   SELECT rowid FROM message_search_fts
+                   WHERE message_search_fts MATCH :search_match
+               )
+           )
+           AND (
                :cursor_sort IS NULL
                OR COALESCE(m.internal_date, m.sent_at, m.synced_at) < :cursor_sort
                OR (
@@ -8760,6 +8863,7 @@ fn query_pending_page_candidates(
         ":account_id": account_id,
         ":destination_role": role.as_str(),
         ":search_pattern": search_pattern,
+        ":search_match": search_match,
         ":flagged_only": flagged_only,
         ":flagged_name": "\\Flagged",
         ":cursor_sort": cursor.and_then(|cursor| cursor.sort_at.as_deref()),
@@ -14146,8 +14250,12 @@ mod tests {
             name: Some("CcToken".to_owned()),
             email: "cc@example.com".to_owned(),
         }];
-        subject.preview = "PreviewToken and 100% literal".to_owned();
-        subject.body_text = Some("BodyOnlySecret".to_owned());
+        subject.bcc = vec![MailAddress {
+            name: Some("BccMustStayHidden".to_owned()),
+            email: "private@example.com".to_owned(),
+        }];
+        subject.preview = "PreviewToken and 100% literal with 中文搜索".to_owned();
+        subject.body_text = Some("BodyOnlySecret and quote\"needle".to_owned());
         subject.body_fetched = true;
         repository
             .upsert_message(&subject)
@@ -14169,6 +14277,9 @@ mod tests {
             "CcToken",
             "PreviewToken",
             "100%",
+            "中文搜索",
+            "中文",
+            "quote\"needle",
         ] {
             let page = repository
                 .list_mailbox_page(
@@ -14193,6 +14304,19 @@ mod tests {
             .expect("body-inclusive local search");
         assert_eq!(body_page.items.len(), 1);
         assert_eq!(body_page.items[0].message.uid, 1);
+        assert!(
+            repository
+                .list_mailbox_page(
+                    &account.account_id,
+                    MailboxRole::Inbox,
+                    None,
+                    50,
+                    Some("BccMustStayHidden"),
+                )
+                .expect("Bcc-excluding local search")
+                .items
+                .is_empty()
+        );
     }
 
     #[test]
@@ -15804,7 +15928,7 @@ mod tests {
         let version: u32 = connection
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .expect("schema version");
-        assert_eq!(version, 25);
+        assert_eq!(version, 26);
         let payload_index_exists: bool = connection
             .query_row(
                 "SELECT EXISTS(
@@ -15872,7 +15996,7 @@ mod tests {
             connection
                 .query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))
                 .expect("schema version"),
-            25
+            26
         );
         connection
             .execute(
@@ -15889,6 +16013,140 @@ mod tests {
                 )
                 .expect("remaining dirty rows"),
             0
+        );
+    }
+
+    #[test]
+    fn v26_migration_backfills_and_maintains_trigram_message_search() {
+        let (_directory, repository, account) = setup();
+        initialize_mailbox(
+            &repository,
+            &account.account_id,
+            MailboxRole::Inbox,
+            "INBOX",
+            96,
+        );
+        let mut searchable = message_with_identity(
+            &account.account_id,
+            "INBOX",
+            1,
+            "2026-07-21T12:00:00Z",
+            "ExistingMigrationToken",
+        );
+        searchable.body_text = Some("MigrationBodyToken".to_owned());
+        searchable.body_fetched = true;
+        repository
+            .upsert_message(&searchable)
+            .expect("pre-migration message");
+        let path = repository.path.clone();
+        let connection = repository.connection().expect("connection");
+        connection
+            .execute_batch(
+                "DROP TRIGGER trg_message_search_insert;
+                 DROP TRIGGER trg_message_search_delete;
+                 DROP TRIGGER trg_message_search_update;
+                 DROP TABLE message_search_fts;",
+            )
+            .expect("restore v25 search schema");
+        connection
+            .pragma_update(None, "user_version", 25)
+            .expect("v25 marker");
+        drop(connection);
+        drop(repository);
+
+        let upgraded = Repository::open(&path).expect("v26 upgrade");
+        let existing = upgraded
+            .list_mailbox_page(
+                &account.account_id,
+                MailboxRole::Inbox,
+                None,
+                10,
+                Some("MigrationBodyToken"),
+            )
+            .expect("backfilled search");
+        assert_eq!(existing.items.len(), 1);
+
+        let connection = upgraded.connection().expect("upgraded connection");
+        let query_plan = connection
+            .prepare(
+                "EXPLAIN QUERY PLAN
+                 SELECT rowid FROM message_search_fts
+                 WHERE message_search_fts MATCH ?1",
+            )
+            .expect("search query plan")
+            .query_map(
+                params![super::search_fts_phrase("MigrationBodyToken")],
+                |row| row.get::<_, String>(3),
+            )
+            .expect("search plan rows")
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .expect("search plan");
+        assert!(
+            query_plan
+                .iter()
+                .any(|detail| detail.contains("VIRTUAL TABLE INDEX")),
+            "unexpected query plan: {query_plan:?}"
+        );
+        assert_eq!(
+            connection
+                .query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))
+                .expect("schema version"),
+            26
+        );
+        drop(connection);
+
+        searchable.subject = "UpdatedMigrationToken".to_owned();
+        searchable.body_text = Some("UpdatedMigrationBody".to_owned());
+        upgraded
+            .upsert_message(&searchable)
+            .expect("indexed message update");
+        assert!(
+            upgraded
+                .list_mailbox_page(
+                    &account.account_id,
+                    MailboxRole::Inbox,
+                    None,
+                    10,
+                    Some("MigrationBodyToken"),
+                )
+                .expect("removed old index terms")
+                .items
+                .is_empty()
+        );
+        assert_eq!(
+            upgraded
+                .list_mailbox_page(
+                    &account.account_id,
+                    MailboxRole::Inbox,
+                    None,
+                    10,
+                    Some("UpdatedMigrationToken"),
+                )
+                .expect("updated index terms")
+                .items
+                .len(),
+            1
+        );
+        upgraded
+            .connection()
+            .expect("delete connection")
+            .execute(
+                "DELETE FROM messages WHERE account_id = ?1 AND mailbox = 'INBOX' AND uid = 1",
+                params![&account.account_id],
+            )
+            .expect("indexed message delete");
+        assert!(
+            upgraded
+                .list_mailbox_page(
+                    &account.account_id,
+                    MailboxRole::Inbox,
+                    None,
+                    10,
+                    Some("UpdatedMigrationToken"),
+                )
+                .expect("deleted index terms")
+                .items
+                .is_empty()
         );
     }
 
@@ -15945,7 +16203,7 @@ mod tests {
         let version: u32 = connection
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .expect("schema version");
-        assert_eq!(version, 25);
+        assert_eq!(version, 26);
         assert!(
             connection
                 .execute(
@@ -16002,7 +16260,7 @@ mod tests {
         let version: u32 = connection
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .expect("schema version");
-        assert_eq!(version, 25);
+        assert_eq!(version, 26);
         assert!(
             super::table_has_column(&connection, "mailboxes", "starred_history_before_uid")
                 .unwrap()
@@ -16159,7 +16417,7 @@ mod tests {
                     .expect("schema version connection")
                     .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
                     .expect("schema version"),
-                25
+                26
             );
 
             assert_eq!(
@@ -16898,7 +17156,7 @@ mod tests {
         let version: u32 = connection
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .expect("schema version");
-        assert_eq!(version, 25);
+        assert_eq!(version, 26);
         for column in ["source_cleanup_pending", "destination_reconciled"] {
             assert!(
                 super::table_has_column(&connection, "pending_message_actions", column).unwrap()
@@ -17043,7 +17301,7 @@ mod tests {
         let version: u32 = connection
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .expect("schema version");
-        assert_eq!(version, 25);
+        assert_eq!(version, 26);
         for column in [
             "operation_id",
             "source_uid_validity",
@@ -17192,7 +17450,7 @@ Body' AS BLOB)
         let version: u32 = connection
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .expect("schema version");
-        assert_eq!(version, 25);
+        assert_eq!(version, 26);
         for column in [
             "local_version",
             "has_unsupported_content",
