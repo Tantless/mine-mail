@@ -3199,6 +3199,7 @@ fn initialize_state(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Erro
     if show_window {
         desktop::show_main_window(app.handle());
     }
+    desktop::start_message_search_backfill(app.handle().clone());
     if request_startup_sync {
         desktop::request_sync(app.handle(), true, "startup");
     }

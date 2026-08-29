@@ -4946,6 +4946,10 @@ impl MailBackend {
             .message_body_cache_usage_bytes(&self.config.account_id)
     }
 
+    pub fn backfill_message_search_index(&self, limit: usize) -> Result<usize> {
+        self.repository.backfill_message_search_index(limit)
+    }
+
     pub fn enforce_body_cache_budget(&self, protected_message_id: Option<i64>) -> Result<usize> {
         let max_total_bytes = self.body_cache_budget_bytes();
         if max_total_bytes == u64::MAX {

@@ -65,6 +65,7 @@ const NEW_MAIL_NOTIFICATION_WINDOW: &str = "new-mail-notification";
 const MESSAGE_MUTATION_COALESCE_WINDOW: Duration = Duration::from_millis(75);
 const MAX_CONCURRENT_ACCOUNT_PIPELINES: usize = 2;
 const ACCOUNT_SYNC_PIPELINE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+const MESSAGE_SEARCH_BACKFILL_BATCH_SIZE: usize = 128;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct McpAccess {
@@ -2148,6 +2149,41 @@ pub(crate) fn start_background_loop(
                     }
                 }
             }
+        }
+    });
+}
+
+pub(crate) fn start_message_search_backfill(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        loop {
+            let mut has_remaining = false;
+            for account_id in app.state::<AccountRuntime>().account_ids() {
+                let backend = match app.state::<BackendState>().local_for(&account_id) {
+                    Ok(backend) => backend,
+                    Err(_) => continue,
+                };
+                let result = tauri::async_runtime::spawn_blocking(move || {
+                    backend.backfill_message_search_index(MESSAGE_SEARCH_BACKFILL_BATCH_SIZE)
+                })
+                .await;
+                match result {
+                    Ok(Ok(remaining)) => has_remaining |= remaining > 0,
+                    Ok(Err(_)) | Err(_) => {
+                        diagnostics::limited_failure(
+                            "message_search_backfill_failed",
+                            "message_search_backfill",
+                            Some(&account_id),
+                            ErrorKind::Database,
+                        );
+                        return;
+                    }
+                }
+            }
+            if !has_remaining {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     });
 }
