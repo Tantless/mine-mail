@@ -618,6 +618,40 @@ pub(crate) fn outbox_preview(raw_rfc822: &[u8]) -> Option<String> {
         })
 }
 
+pub(crate) fn outbox_summary_metadata(
+    raw_rfc822: &[u8],
+) -> (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+) {
+    let Some(message) = MessageParser::default().parse(raw_rfc822) else {
+        return (None, None, None, None);
+    };
+    let subject = message.subject().map(str::to_owned);
+    let body = message.body_text(0).map(|body| body.into_owned());
+    let is_mine_mail_reply = text_header(&message, MINE_MAIL_REPLY_FORMAT_HEADER)
+        .is_some_and(|value| value == MINE_MAIL_REPLY_FORMAT_VERSION);
+    let preview = if is_mine_mail_reply {
+        body.as_deref()
+            .and_then(|body| parse_mine_mail_reply_draft(&message, body).ok())
+            .map(|(authored, _)| compact_text_preview(&authored, 180))
+            .or_else(|| {
+                message
+                    .body_preview(180)
+                    .map(|preview| preview.into_owned())
+            })
+    } else {
+        message
+            .body_preview(180)
+            .map(|preview| preview.into_owned())
+    };
+    let message_id = message.message_id().map(str::to_owned);
+    let message_date = message.date().map(|date| date.to_rfc3339());
+    (subject, preview, message_id, message_date)
+}
+
 pub(crate) fn outbox_body_text(raw_rfc822: &[u8]) -> Option<String> {
     MessageParser::default()
         .parse(raw_rfc822)
@@ -2768,8 +2802,8 @@ mod tests {
         draft_has_unsupported_content, extract_attachment, extract_renderable_html,
         index_message_attachments, is_unicode_direction_control, outbox_body_html,
         outbox_body_text, outbox_has_reply_headers, outbox_message_id, outbox_preview,
-        outbox_sent_at, outbox_subject, parse_draft_message, parse_incoming_message,
-        parse_incoming_summary_or_fallback, prepare_forward_source,
+        outbox_sent_at, outbox_subject, outbox_summary_metadata, parse_draft_message,
+        parse_incoming_message, parse_incoming_summary_or_fallback, prepare_forward_source,
         prepare_forward_source_without_attachments, render_message_html,
         replace_ascii_case_insensitive_bounded, restore_outbox_envelope, safe_attachment_filename,
         sanitize_compose_html, stable_digest,
@@ -2915,6 +2949,12 @@ JVBERi0xLjcK
             outbox_body_text(&outgoing.raw_rfc822).as_deref(),
             Some("Hello, 世界")
         );
+        let (subject, preview, message_id, message_date) =
+            outbox_summary_metadata(&outgoing.raw_rfc822);
+        assert_eq!(subject.as_deref(), Some("中文主题"));
+        assert_eq!(preview.as_deref(), Some("Hello, 世界"));
+        assert_eq!(message_id, outbox_message_id(&outgoing.raw_rfc822));
+        assert_eq!(message_date, outbox_sent_at(&outgoing.raw_rfc822));
         let message_id = outbox_message_id(&outgoing.raw_rfc822).expect("Message-ID");
         assert!(message_id.ends_with("@mine-mail.invalid"));
         assert!(outbox_sent_at(&outgoing.raw_rfc822).is_some());

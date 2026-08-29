@@ -25,9 +25,10 @@ use mine_mail::{
     DraftAttachmentMutationOutcome, DraftDeleteKind, DraftDto as CoreDraftDto, DraftSaveKind,
     DraftSaveOutcome, ForwardContext, ForwardPreparationError, ForwardPreparationErrorKind,
     ForwardPreparationOutcome, ForwardQuotedRenderMode, ForwardWarning, InboxMessage, MailAddress,
-    MailBackend, MailboxRole, OutboxItem, OutboxRecipientGroups, OutboxStatus, PreparedForward,
-    ReplyContext, StationeryTheme, outbox_body_html, outbox_body_text, outbox_has_reply_headers,
-    outbox_message_id, outbox_preview, outbox_sent_at, outbox_subject, sanitize_compose_html,
+    MailBackend, MailboxRole, OutboxItem, OutboxRecipientGroups, OutboxStatus, OutboxSummary,
+    PreparedForward, ReplyContext, StationeryTheme, outbox_body_html, outbox_body_text,
+    outbox_has_reply_headers, outbox_message_id, outbox_preview, outbox_sent_at, outbox_subject,
+    sanitize_compose_html,
 };
 use serde::Serialize;
 use tauri::{AppHandle, Manager, RunEvent, State, WebviewWindowBuilder, WindowEvent};
@@ -1095,6 +1096,27 @@ impl From<OutboxItem> for OutboxItemDto {
             sent_at: value.sent_at,
             message_id,
             message_date,
+        }
+    }
+}
+
+impl From<OutboxSummary> for OutboxItemDto {
+    fn from(value: OutboxSummary) -> Self {
+        let last_error = safe_outbox_last_error(value.status, value.last_error.as_deref());
+        Self {
+            id: value.id,
+            draft_id: value.draft_id,
+            recipients: value.recipients,
+            recipient_groups: value.recipient_groups.map(Into::into),
+            subject: value.subject,
+            preview: value.preview,
+            status: value.status,
+            attempts: value.attempts,
+            last_error,
+            created_at: value.created_at,
+            sent_at: value.sent_at,
+            message_id: value.message_id,
+            message_date: value.message_date,
         }
     }
 }

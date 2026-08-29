@@ -330,11 +330,7 @@ async fn run(cli: Cli) -> Result<Value> {
             )))
         }
         Command::Outbox => {
-            let items = backend
-                .list_outbox()?
-                .into_iter()
-                .map(safe_outbox)
-                .collect::<Vec<_>>();
+            let items = backend.list_outbox()?;
             Ok(json!(items))
         }
         Command::RetryOutbox { id } => Ok(json!(safe_outbox(backend.retry_outbox(&id).await?))),

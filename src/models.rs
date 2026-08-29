@@ -957,6 +957,29 @@ pub struct OutboxItem {
     pub raw_rfc822: Vec<u8>,
 }
 
+/// Body-free metadata for an Outbox list row. Complete RFC822 bytes may be
+/// parsed one row at a time but are never retained in the returned collection.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct OutboxSummary {
+    pub id: String,
+    pub account_id: String,
+    pub draft_id: Option<String>,
+    pub draft_revision: Option<u64>,
+    pub draft_local_version: Option<u64>,
+    pub recipients: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipient_groups: Option<OutboxRecipientGroups>,
+    pub subject: String,
+    pub preview: String,
+    pub status: OutboxStatus,
+    pub attempts: u32,
+    pub last_error: Option<String>,
+    pub created_at: String,
+    pub sent_at: Option<String>,
+    pub message_id: Option<String>,
+    pub message_date: Option<String>,
+}
+
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 pub struct SyncReport {
     pub mailbox: String,

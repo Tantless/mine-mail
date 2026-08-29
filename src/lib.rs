@@ -36,9 +36,9 @@ pub use models::{
     MailboxCapabilityUnavailableReason, MailboxRole, MessageActionKind, MessageMutationDrainReport,
     MessageMutationErrorKind, MessageMutationReceipt, MessagePage, MessagePageCursor,
     MessagePageItem, MutationStatus, OutboxItem, OutboxRecipientGroups, OutboxStatus,
-    PendingMessageProjection, PreparedForward, RemoteHistoryState, RemoteMutationPhase,
-    ReplyContext, StationeryTheme, SyncBatchProgress, SyncReport, SystemFlagKind,
-    SystemFlagMutationReceipt, normalize_contact_email,
+    OutboxSummary, PendingMessageProjection, PreparedForward, RemoteHistoryState,
+    RemoteMutationPhase, ReplyContext, StationeryTheme, SyncBatchProgress, SyncReport,
+    SystemFlagKind, SystemFlagMutationReceipt, normalize_contact_email,
 };
 
 /// Rebuilds the preferred HTML body from the locally cached RFC822 message and

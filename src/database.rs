@@ -22,14 +22,17 @@ use crate::{
     AccountConfig, ComposeFormat, ComposeRequest, ContactActivity, Draft, InboxMessage, MailError,
     OutboxItem, OutboxRecipientGroups, OutboxStatus, Result,
     managed_attachments::ImportedManagedAttachment,
-    mime::{build_envelope, draft_has_unsupported_content, reply_message_ids},
+    mime::{
+        build_envelope, draft_has_unsupported_content, outbox_message_id, outbox_summary_metadata,
+        reply_message_ids,
+    },
     models::{
         AttachmentDisposition, AttachmentMeta, DraftAttachmentMeta, DraftDto, ForwardContext,
         ForwardQuotedRenderMode, MailboxCapability, MailboxCapabilityStatus,
         MailboxCapabilityUnavailableReason, MailboxRole, MessageActionKind,
         MessageMutationErrorKind, MessageMutationReceipt, MessagePage, MessagePageCursor,
-        MessagePageItem, MutationStatus, PendingMessageProjection, RemoteHistoryState,
-        RemoteMutationPhase, SystemFlagKind,
+        MessagePageItem, MutationStatus, OutboxSummary, PendingMessageProjection,
+        RemoteHistoryState, RemoteMutationPhase, SystemFlagKind,
     },
 };
 
@@ -79,6 +82,9 @@ const DRAFT_VERSION_SNAPSHOT_COLUMNS: &str = "account_id, draft_id, draft_local_
     reply_context_json, has_unsupported_content";
 const OUTBOX_COLUMNS: &str = "id, account_id, draft_id, draft_revision, draft_local_version, \
     recipients_json, status, attempts, last_error, created_at, sent_at, raw_rfc822, \
+    recipient_groups_json";
+const OUTBOX_METADATA_COLUMNS: &str = "id, account_id, draft_id, draft_revision, draft_local_version, \
+    recipients_json, status, attempts, last_error, created_at, sent_at, X'', \
     recipient_groups_json";
 const ALIASED_MESSAGE_SUMMARY_COLUMNS: &str = "m.id, m.account_id, m.mailbox, m.uid, \
     m.message_id, m.in_reply_to_json, m.references_json, m.subject, m.sender_json, m.to_json, \
@@ -216,6 +222,12 @@ pub(crate) struct ContactMessageSource {
 pub(crate) struct DirtyContactActivity {
     pub email: String,
     pub revision: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct OutboxReconciliationCandidate {
+    pub id: String,
+    pub message_id: Option<String>,
 }
 
 /// Internal draft row including synchronization metadata. The public `Draft`
@@ -5701,8 +5713,8 @@ impl Repository {
             .map_err(Into::into)
     }
 
-    pub(crate) fn list_outbox(&self, account_id: &str) -> Result<Vec<OutboxItem>> {
-        self.query_outbox(
+    pub(crate) fn list_outbox(&self, account_id: &str) -> Result<Vec<OutboxSummary>> {
+        self.query_outbox_summaries(
             "WHERE account_id = ?1
                AND status <> 'sent'
              ORDER BY created_at ASC, id ASC",
@@ -5710,8 +5722,11 @@ impl Repository {
         )
     }
 
-    pub(crate) fn list_sent_outbox_fallbacks(&self, account_id: &str) -> Result<Vec<OutboxItem>> {
-        self.query_outbox(
+    pub(crate) fn list_sent_outbox_fallbacks(
+        &self,
+        account_id: &str,
+    ) -> Result<Vec<OutboxSummary>> {
+        self.query_outbox_summaries(
             "WHERE account_id = ?1
                AND status = 'sent'
              ORDER BY COALESCE(sent_at, created_at) DESC, id DESC",
@@ -5722,20 +5737,31 @@ impl Repository {
     pub(crate) fn list_sent_reconciliation_candidates(
         &self,
         account_id: &str,
-    ) -> Result<Vec<OutboxItem>> {
-        self.query_outbox(
-            "WHERE account_id = ?1
+    ) -> Result<Vec<OutboxReconciliationCandidate>> {
+        let connection = self.connection()?;
+        let mut statement = connection.prepare(
+            "SELECT id, raw_rfc822
+             FROM outbox
+             WHERE account_id = ?1
                AND status IN ('sent', 'delivery_unknown')
              ORDER BY created_at ASC, id ASC",
-            account_id,
-        )
+        )?;
+        let rows = statement.query_map(params![account_id], |row| {
+            let raw_rfc822 = row.get::<_, Vec<u8>>(1)?;
+            Ok(OutboxReconciliationCandidate {
+                id: row.get(0)?,
+                message_id: outbox_message_id(&raw_rfc822),
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
     }
 
-    fn query_outbox(&self, suffix: &str, account_id: &str) -> Result<Vec<OutboxItem>> {
+    fn query_outbox_summaries(&self, suffix: &str, account_id: &str) -> Result<Vec<OutboxSummary>> {
         let connection = self.connection()?;
         let sql = format!("SELECT {OUTBOX_COLUMNS} FROM outbox {suffix}");
         let mut statement = connection.prepare(&sql)?;
-        let rows = statement.query_map(params![account_id], row_to_outbox)?;
+        let rows = statement.query_map(params![account_id], row_to_outbox_summary)?;
         rows.collect::<std::result::Result<Vec<_>, _>>()
             .map_err(Into::into)
     }
@@ -6092,7 +6118,7 @@ impl Repository {
     ) -> Result<bool> {
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let sql = format!("SELECT {OUTBOX_COLUMNS} FROM outbox WHERE id = ?1");
+        let sql = format!("SELECT {OUTBOX_METADATA_COLUMNS} FROM outbox WHERE id = ?1");
         let Some(outbox) = transaction
             .query_row(&sql, params![outbox_id], row_to_outbox)
             .optional()?
@@ -10531,6 +10557,29 @@ fn row_to_outbox(row: &Row<'_>) -> rusqlite::Result<OutboxItem> {
     })
 }
 
+fn row_to_outbox_summary(row: &Row<'_>) -> rusqlite::Result<OutboxSummary> {
+    let item = row_to_outbox(row)?;
+    let (subject, preview, message_id, message_date) = outbox_summary_metadata(&item.raw_rfc822);
+    Ok(OutboxSummary {
+        subject: subject.unwrap_or_default(),
+        preview: preview.unwrap_or_default(),
+        message_id,
+        message_date,
+        id: item.id,
+        account_id: item.account_id,
+        draft_id: item.draft_id,
+        draft_revision: item.draft_revision,
+        draft_local_version: item.draft_local_version,
+        recipients: item.recipients,
+        recipient_groups: item.recipient_groups,
+        status: item.status,
+        attempts: item.attempts,
+        last_error: item.last_error,
+        created_at: item.created_at,
+        sent_at: item.sent_at,
+    })
+}
+
 fn ensure_changed(changed: usize, entity: &'static str, id: String) -> Result<()> {
     if changed == 0 {
         Err(MailError::NotFound { entity, id })
@@ -14882,6 +14931,25 @@ mod tests {
         repository
             .finalize_outbox_sent(&base.id)
             .expect("mark sent fallback");
+
+        let summaries = repository
+            .list_sent_outbox_fallbacks(&account.account_id)
+            .expect("body-free sent fallbacks");
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].subject, "Exact");
+        assert_eq!(summaries[0].preview, "Body");
+        assert_eq!(
+            summaries[0].message_id.as_deref(),
+            Some("same-message@example.com")
+        );
+        let candidates = repository
+            .list_sent_reconciliation_candidates(&account.account_id)
+            .expect("bounded reconciliation candidates");
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(
+            candidates[0].message_id.as_deref(),
+            Some("same-message@example.com")
+        );
 
         assert!(
             !repository

@@ -52,7 +52,7 @@ use crate::{
         bounded_original_attachment_name, build_draft_message_revision,
         build_draft_message_revision_with_attachments, build_outgoing_message,
         build_outgoing_message_with_attachments, decode_remote_mime_part, extract_attachment,
-        index_message_attachments, outbox_message_id, parse_draft_message, parse_incoming_message,
+        index_message_attachments, parse_draft_message, parse_incoming_message,
         parse_incoming_summary_or_fallback, prepare_forward_source,
         prepare_forward_source_without_attachments, render_message_html, restore_outbox_envelope,
         safe_attachment_filename, sanitize_compose_html, validate_attachment_id,
@@ -67,8 +67,8 @@ use crate::{
         ForwardQuotedRenderMode, ForwardWarning, MailboxCapability, MailboxCapabilityStatus,
         MailboxCapabilityUnavailableReason, MessageActionKind, MessageMutationDrainReport,
         MessageMutationErrorKind, MessageMutationReceipt, MessagePage, MessagePageCursor,
-        MutationStatus, PreparedForward, RemoteHistoryState, RemoteMutationPhase, SystemFlagKind,
-        SystemFlagMutationReceipt, normalize_contact_email,
+        MutationStatus, OutboxSummary, PreparedForward, RemoteHistoryState, RemoteMutationPhase,
+        SystemFlagKind, SystemFlagMutationReceipt, normalize_contact_email,
     },
     smtp_client::SmtpClient,
 };
@@ -1462,7 +1462,7 @@ impl MailBackend {
             .repository
             .list_sent_reconciliation_candidates(&self.config.account_id)?
         {
-            let Some(message_id) = outbox_message_id(&candidate.raw_rfc822) else {
+            let Some(message_id) = candidate.message_id else {
                 continue;
             };
             if self.repository.reconcile_outbox_with_cached_sent(
@@ -7168,11 +7168,11 @@ impl MailBackend {
         })
     }
 
-    pub fn list_outbox(&self) -> Result<Vec<OutboxItem>> {
+    pub fn list_outbox(&self) -> Result<Vec<OutboxSummary>> {
         self.repository.list_outbox(&self.config.account_id)
     }
 
-    pub fn list_sent_outbox_fallbacks(&self) -> Result<Vec<OutboxItem>> {
+    pub fn list_sent_outbox_fallbacks(&self) -> Result<Vec<OutboxSummary>> {
         self.repository
             .list_sent_outbox_fallbacks(&self.config.account_id)
     }
