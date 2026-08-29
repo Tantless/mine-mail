@@ -101,6 +101,8 @@ const MAX_MAILBOX_DISPLAY_CHARS: usize = 1_024;
 const MAX_IDENTITY_MESSAGE_ID_CHARS: usize = 1_024;
 const MAX_IDENTITY_DATE_CHARS: usize = 128;
 const MAX_SUMMARY_PERSIST_BATCH_SIZE: usize = 50;
+const SUPERSEDED_OUTBOX_REASON: &str =
+    "superseded by a newer confirmed draft version before delivery";
 
 /// Persisted IMAP synchronization cursor for one account/mailbox pair.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -6087,6 +6089,39 @@ impl Repository {
             .map_err(Into::into)
     }
 
+    /// Removes only failed attempts that a newer immutable send has already
+    /// superseded, including detached rows created by older Mine Mail builds.
+    /// Active, uncertain, latest rejected, and retryable attempts remain.
+    pub(crate) fn retire_superseded_outbox_items(&self, account_id: &str) -> Result<usize> {
+        let connection = self.connection()?;
+        connection
+            .execute(
+                "DELETE FROM outbox
+                 WHERE account_id = ?1
+                   AND (
+                       (
+                           status = 'rejected'
+                           AND draft_id IS NULL
+                           AND last_error = ?2
+                       )
+                       OR (
+                           status IN ('retryable', 'rejected')
+                           AND draft_id IS NOT NULL
+                           AND draft_local_version IS NOT NULL
+                           AND EXISTS (
+                               SELECT 1
+                               FROM outbox newer
+                               WHERE newer.account_id = outbox.account_id
+                                 AND newer.draft_id = outbox.draft_id
+                                 AND newer.draft_local_version > outbox.draft_local_version
+                           )
+                       )
+                   )",
+                params![account_id, SUPERSEDED_OUTBOX_REASON],
+            )
+            .map_err(Into::into)
+    }
+
     /// A process can crash after the SMTP server accepted a message but before
     /// the local `sent` transition. Such messages must not be blindly retried.
     pub(crate) fn recover_sending_as_delivery_unknown(&self) -> Result<usize> {
@@ -10139,14 +10174,9 @@ fn prepare_new_draft_send(
     }
 
     transaction.execute(
-        "UPDATE outbox SET
-             status = 'rejected',
-             last_error = 'superseded by a newer confirmed draft version before delivery',
-             draft_id = NULL,
-             draft_revision = NULL,
-             draft_local_version = NULL
+        "DELETE FROM outbox
          WHERE draft_id = ?1
-           AND status = 'retryable'
+           AND status IN ('retryable', 'rejected')
            AND (draft_local_version IS NULL OR draft_local_version <> ?2)",
         params![draft_id, u64_to_i64(draft_local_version)],
     )?;
@@ -10612,7 +10642,8 @@ mod tests {
     use super::{
         DraftRecord, GmailSyncState, MAX_MESSAGE_CURSORS_PER_ACCOUNT,
         MAX_SUMMARY_PERSIST_BATCH_SIZE, MESSAGE_CURSOR_TTL_SECONDS, MailboxHistory, MailboxState,
-        NewDraftAttachment, Repository, StarredMailboxHistory, migrate_message_previews_v10,
+        NewDraftAttachment, Repository, SUPERSEDED_OUTBOX_REASON, StarredMailboxHistory,
+        migrate_message_previews_v10, u64_to_i64,
     };
     use crate::{
         AccountConfig, AttachmentDisposition, AttachmentMeta, ComposeFormat, Draft, ForwardContext,
@@ -15819,7 +15850,7 @@ mod tests {
     }
 
     #[test]
-    fn rejected_and_retryable_v1_do_not_leave_a_second_send_path_after_v2() {
+    fn newer_send_retires_rejected_and_retryable_older_versions() {
         let (_directory, repository, account) = setup();
 
         let rejected_v1 = draft_record(&account.account_id, "rejected-draft", "rejected V1", 1, 0);
@@ -15844,9 +15875,10 @@ mod tests {
         repository
             .enqueue_and_claim_outbox(&rejected_v2_send)
             .expect("definitively rejected V1 must not block V2");
-        let old_rejected = repository.get_outbox(&rejected_attempt.id).unwrap();
-        assert_eq!(old_rejected.status, OutboxStatus::Rejected);
-        assert_eq!(old_rejected.raw_rfc822, rejected_attempt.raw_rfc822);
+        assert!(matches!(
+            repository.get_outbox(&rejected_attempt.id),
+            Err(MailError::NotFound { .. })
+        ));
 
         let retryable_v1 =
             draft_record(&account.account_id, "retryable-draft", "retryable V1", 1, 0);
@@ -15872,19 +15904,148 @@ mod tests {
             .enqueue_and_claim_outbox(&retryable_v2_send)
             .expect("V2 atomically supersedes retryable V1");
 
-        let superseded = repository.get_outbox(&retryable_attempt.id).unwrap();
-        assert_eq!(superseded.status, OutboxStatus::Rejected);
-        assert_eq!(superseded.draft_id, None);
+        assert!(matches!(
+            repository.get_outbox(&retryable_attempt.id),
+            Err(MailError::NotFound { .. })
+        ));
+    }
+
+    #[test]
+    fn superseded_outbox_cleanup_releases_attachment_ownership_and_legacy_rows() {
+        let (_directory, repository, account) = setup();
+        let base = draft_record(&account.account_id, "attachment-send", "Version one", 1, 0);
+        repository.save_draft_record(&base).expect("base draft");
+        let attachment = new_attachment("obsolete.txt", None);
+        repository
+            .add_draft_attachments_if_local_version(
+                &account.account_id,
+                &base.draft.id,
+                base.local_version,
+                std::slice::from_ref(&attachment),
+                "2026-07-28T05:00:00Z",
+            )
+            .expect("attach obsolete payload")
+            .expect("current attachment version");
+        let version_one = repository
+            .get_draft_record(&base.draft.id)
+            .expect("attached version one");
+        let old_attempt = linked_outbox(
+            &version_one,
+            "attachment-send-v1",
+            OutboxStatus::Retryable,
+            1,
+        );
+        repository
+            .enqueue_outbox(&old_attempt)
+            .expect("old retryable attempt");
+        assert_eq!(
+            repository
+                .list_outbox_attachments(&account.account_id, &old_attempt.id)
+                .expect("old Outbox attachment ownership")
+                .len(),
+            1
+        );
+
+        let mut version_two = version_one.clone();
+        version_two.local_version += 1;
+        version_two.draft.local_version = version_two.local_version;
+        version_two.revision += 1;
+        version_two.draft.subject = "Version two".to_owned();
+        version_two.draft.raw_rfc822 = b"version two bytes".to_vec();
+        repository
+            .save_draft_record(&version_two)
+            .expect("newer draft version");
+        let newer_attempt =
+            linked_outbox(&version_two, "attachment-send-v2", OutboxStatus::Queued, 0);
+        repository
+            .enqueue_and_claim_outbox(&newer_attempt)
+            .expect("newer immutable send");
+        assert!(matches!(
+            repository.get_outbox(&old_attempt.id),
+            Err(MailError::NotFound { .. })
+        ));
         assert!(
-            superseded
-                .last_error
-                .as_deref()
-                .is_some_and(|error| error.contains("superseded by a newer confirmed draft"))
+            repository
+                .list_outbox_attachments(&account.account_id, &old_attempt.id)
+                .expect("released old Outbox attachment ownership")
+                .is_empty()
+        );
+
+        let legacy = OutboxItem {
+            id: "legacy-superseded".to_owned(),
+            account_id: account.account_id.clone(),
+            draft_id: None,
+            draft_revision: None,
+            draft_local_version: None,
+            recipients: vec!["receiver@example.com".to_owned()],
+            recipient_groups: None,
+            status: OutboxStatus::Rejected,
+            attempts: 1,
+            last_error: Some(SUPERSEDED_OUTBOX_REASON.to_owned()),
+            created_at: "2026-07-28T04:00:00Z".to_owned(),
+            sent_at: None,
+            raw_rfc822: b"legacy superseded bytes".to_vec(),
+        };
+        repository
+            .enqueue_outbox(&legacy)
+            .expect("legacy superseded row");
+        let latest_rejected = OutboxItem {
+            id: "latest-detached-rejected".to_owned(),
+            last_error: Some("permanent rejection".to_owned()),
+            ..legacy.clone()
+        };
+        repository
+            .enqueue_outbox(&latest_rejected)
+            .expect("latest rejected row");
+        let legacy_linked = OutboxItem {
+            id: "legacy-linked-rejected".to_owned(),
+            status: OutboxStatus::Rejected,
+            last_error: Some("permanent rejection".to_owned()),
+            ..old_attempt.clone()
+        };
+        repository
+            .connection()
+            .expect("legacy insertion connection")
+            .execute(
+                "INSERT INTO outbox (
+                     id, account_id, draft_id, draft_revision, draft_local_version,
+                     recipients_json, recipient_groups_json, status, attempts, last_error,
+                     created_at, sent_at, raw_rfc822
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, '[\"receiver@example.com\"]',
+                           '{\"to\":[\"receiver@example.com\"],\"cc\":[],\"bcc\":[]}',
+                           'rejected', 1, 'permanent rejection', ?6, NULL, ?7)",
+                params![
+                    &legacy_linked.id,
+                    &legacy_linked.account_id,
+                    &legacy_linked.draft_id,
+                    legacy_linked.draft_revision.map(u64_to_i64),
+                    legacy_linked.draft_local_version.map(u64_to_i64),
+                    &legacy_linked.created_at,
+                    &legacy_linked.raw_rfc822,
+                ],
+            )
+            .expect("legacy linked rejected row");
+        assert_eq!(
+            repository
+                .retire_superseded_outbox_items(&account.account_id)
+                .expect("legacy cleanup"),
+            2
         );
         assert!(matches!(
-            repository.claim_retryable_outbox(&retryable_attempt.id, &account.account_id),
-            Err(MailError::Validation(_))
+            repository.get_outbox(&legacy.id),
+            Err(MailError::NotFound { .. })
         ));
+        assert!(matches!(
+            repository.get_outbox(&legacy_linked.id),
+            Err(MailError::NotFound { .. })
+        ));
+        assert_eq!(
+            repository
+                .get_outbox(&latest_rejected.id)
+                .expect("latest rejection remains visible")
+                .status,
+            OutboxStatus::Rejected
+        );
     }
 
     #[test]

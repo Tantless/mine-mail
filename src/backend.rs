@@ -842,6 +842,8 @@ impl MailBackend {
             self.repository.recover_queued_as_retryable()?;
             self.repository.recover_sending_as_delivery_unknown()?;
         }
+        self.repository
+            .retire_superseded_outbox_items(&self.config.account_id)?;
         self.cleanup_managed_attachments()?;
         Ok(())
     }
@@ -7364,7 +7366,9 @@ impl MailBackend {
                 retryable.status = OutboxStatus::Retryable;
                 retryable.last_error = Some(error.to_string());
                 self.repository.enqueue_new_outbox(&retryable)?;
-                return self.repository.get_outbox(&outbox_id);
+                let persisted = self.repository.get_outbox(&outbox_id)?;
+                let _ = self.cleanup_managed_attachments();
+                return Ok(persisted);
             }
         };
 
@@ -7375,7 +7379,6 @@ impl MailBackend {
         match client.send_raw(&envelope, &claimed.raw_rfc822).await {
             Ok(()) => {
                 self.repository.finalize_outbox_sent(&outbox_id)?;
-                let _ = self.cleanup_managed_attachments();
             }
             Err(failure) => {
                 self.repository.update_outbox_status(
@@ -7385,6 +7388,7 @@ impl MailBackend {
                 )?;
             }
         }
+        let _ = self.cleanup_managed_attachments();
 
         self.repository.get_outbox(&outbox_id)
     }

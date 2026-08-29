@@ -762,6 +762,10 @@ existing visual system normally changes this document rather than `DESIGN.md`.
   requires a new review.
 - A manual retry reuses the immutable RFC822 bytes and envelope; it does not
   rebuild from the editable draft.
+- Confirming a newer draft version into Outbox permanently retires older
+  retryable or rejected attempts for that draft and releases their immutable
+  attachment references. Queued, sending, and uncertain outcomes are never
+  retired by this cleanup.
 - Graceful shutdown lets an in-flight SMTP operation record its confirmed or
   uncertain outcome. Crash recovery converts abandoned sending state into a safe
   reviewable outcome rather than an automatic resend.
