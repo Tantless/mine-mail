@@ -36,7 +36,6 @@ function releaseFixture({ draft = false } = {}) {
   const names = [
     "latest.json",
     `Mine-Mail_${version}_windows-x64-installer.exe`,
-    `Mine-Mail_${version}_windows-x64-updater.exe`,
     `Mine.Mail_${version}_aarch64.dmg`,
     `Mine.Mail_${version}_aarch64.app.tar.gz`,
     `Mine.Mail_${version}_amd64.deb`,
@@ -56,8 +55,8 @@ function releaseFixture({ draft = false } = {}) {
     "linux-x86_64": `Mine.Mail_${version}_amd64.AppImage`,
     "linux-x86_64-appimage": `Mine.Mail_${version}_amd64.AppImage`,
     "linux-x86_64-deb": `Mine.Mail_${version}_amd64.deb`,
-    "windows-x86_64": `Mine-Mail_${version}_windows-x64-updater.exe`,
-    "windows-x86_64-nsis": `Mine-Mail_${version}_windows-x64-updater.exe`,
+    "windows-x86_64": `Mine-Mail_${version}_windows-x64-installer.exe`,
+    "windows-x86_64-nsis": `Mine-Mail_${version}_windows-x64-installer.exe`,
   };
   const platforms = Object.fromEntries(
     Object.entries(platformAssets).map(([platform, name]) => [
@@ -115,7 +114,7 @@ test("rejects missing final updater notes", () => {
   );
 });
 
-test("redirects generated Windows updater entries to the distinctly named updater", () => {
+test("redirects generated Windows updater entries to the public native installer", () => {
   const fixture = releaseFixture({ draft: true });
   const internalUpdaterName = `Mine.Mail_${version}_x64-setup.exe`;
   const internalUpdater = {
@@ -133,25 +132,25 @@ test("redirects generated Windows updater entries to the distinctly named update
   for (const platform of ["windows-x86_64", "windows-x86_64-nsis"]) {
     assert.equal(
       configured.platforms[platform].url,
-      `https://github.com/${repository}/releases/download/${tag}/Mine-Mail_${version}_windows-x64-updater.exe`,
+      `https://github.com/${repository}/releases/download/${tag}/Mine-Mail_${version}_windows-x64-installer.exe`,
     );
     assert.equal(configured.platforms[platform].signature, minisignEnvelope());
   }
 });
 
-test("keeps already configured Windows updater metadata stable during draft recovery", () => {
+test("keeps already configured Windows installer metadata stable during draft recovery", () => {
   const fixture = releaseFixture();
   assert.deepEqual(configureWindowsUpdater(fixture), fixture.manifest);
 });
 
-test("rejects Windows updater metadata from outside the generated release assets", () => {
+test("rejects Windows updater metadata from outside the generated or public installer assets", () => {
   const fixture = releaseFixture();
   fixture.manifest.platforms["windows-x86_64"].url =
     "https://downloads.example.invalid/internal.exe";
 
   assert.throws(
     () => configureWindowsUpdater(fixture),
-    /must originate from the generated or dedicated Windows updater asset/,
+    /must originate from the generated or public Windows installer asset/,
   );
 });
 
@@ -206,7 +205,7 @@ test("replaces draft release URLs with version-pinned download URLs", () => {
 test("rejects updater URLs outside the release during normalization", () => {
   const fixture = releaseFixture();
   fixture.manifest.platforms["windows-x86_64-nsis"].url =
-    "https://downloads.example.invalid/Mine-Mail_1.2.3_windows-x64-updater.exe";
+    "https://downloads.example.invalid/Mine-Mail_1.2.3_windows-x64-installer.exe";
 
   assert.throws(
     () => normalizeUpdaterManifest(fixture),
@@ -216,11 +215,11 @@ test("rejects updater URLs outside the release during normalization", () => {
 
 test("requires version-pinned download URLs in the validated manifest", () => {
   const fixture = releaseFixture();
-  const updaterAsset = fixture.releaseAssets.find(
+  const installerAsset = fixture.releaseAssets.find(
     (asset) =>
-      asset.name === `Mine-Mail_${version}_windows-x64-updater.exe`,
+      asset.name === `Mine-Mail_${version}_windows-x64-installer.exe`,
   );
-  fixture.manifest.platforms["windows-x86_64-nsis"].url = updaterAsset.url;
+  fixture.manifest.platforms["windows-x86_64-nsis"].url = installerAsset.url;
 
   assert.throws(
     () => validateReleaseAssets(fixture),
@@ -286,29 +285,49 @@ test("tag builds keep the release draft until curated updater notes are ready", 
   assert.doesNotMatch(workflow, /gh release edit[\s\S]*--draft=false/);
 });
 
-test("Windows release publishes distinctly named installer and updater packages", () => {
+test("Windows release publishes one directly named native NSIS installer", () => {
   const workflow = fs.readFileSync(
     new URL("../workflows/release.yml", import.meta.url),
     "utf8",
   );
-  const buildScript = fs.readFileSync(
-    new URL("../../installer/windows/scripts/build-release.ps1", import.meta.url),
+  const tauriConfig = JSON.parse(
+    fs.readFileSync(
+      new URL("../../web/src-tauri/tauri.conf.json", import.meta.url),
+      "utf8",
+    ),
+  );
+  const nsisTemplate = fs.readFileSync(
+    new URL("../../web/src-tauri/windows/nsis/installer.nsi", import.meta.url),
     "utf8",
   );
 
   assert.match(
     workflow,
-    /Mine-Mail_\$\{version\}_windows-x64-updater\.exe/,
-  );
-  assert.match(
-    buildScript,
-    /Mine-Mail_\$\{Version\}_windows-x64-installer\.exe/,
+    /Mine-Mail_\$\{version\}_windows-x64-installer\.exe/,
   );
   assert.match(workflow, /Mine\.Mail_\$\{version\}_x64-setup\.exe/);
+  assert.doesNotMatch(workflow, /windows-x64-updater\.exe/);
+  assert.doesNotMatch(workflow, /installer\/windows/);
   assert.doesNotMatch(workflow, /signer sign/);
-  assert.match(workflow, /Windows 11 x64（AMD\/Intel 64 位，推荐首次安装）/);
-  assert.match(workflow, /Windows 11 x64（应用内自动更新专用）/);
+  assert.match(workflow, /Windows 11 x64（AMD\/Intel 64 位）/);
   assert.match(workflow, /macOS 14\+ Apple Silicon（应用内自动更新专用）/);
+  assert.equal(
+    tauriConfig.bundle.windows.nsis.template,
+    "windows/nsis/installer.nsi",
+  );
+  for (const key of [
+    "headerImage",
+    "sidebarImage",
+    "uninstallerHeaderImage",
+    "installerHooks",
+  ]) {
+    assert.equal(tauriConfig.bundle.windows.nsis[key], undefined);
+  }
+  assert.match(nsisTemplate, /MUI_PAGE_CUSTOMFUNCTION_SHOW MineMailFinishShow/);
+  assert.match(nsisTemplate, /开机时启动 Mine Mail/);
+  assert.match(nsisTemplate, /--background/);
+  assert.match(nsisTemplate, /MINE_MAIL_AUTOSTART_APPROVED_KEY/);
+  assert.match(nsisTemplate, /RegGetValueW[\s\S]*\$5 = 0[\s\S]*\$6 = 0/);
 });
 
 test("release skill writes and verifies platform-specific GitHub Release notes", () => {
@@ -319,8 +338,8 @@ test("release skill writes and verifies platform-specific GitHub Release notes",
 
   assert.match(skill, /## 下载与系统要求/);
   assert.match(skill, /Mine-Mail_X\.Y\.Z_windows-x64-installer\.exe/);
-  assert.match(skill, /Mine-Mail_X\.Y\.Z_windows-x64-updater\.exe/);
-  assert.match(skill, /Windows 11 x64（AMD\/Intel 64 位，推荐首次安装）/);
+  assert.doesNotMatch(skill, /windows-x64-updater\.exe/);
+  assert.match(skill, /Windows 11 x64（AMD\/Intel 64 位）/);
   assert.match(skill, /gh release edit vX\.Y\.Z/);
   assert.match(skill, /Read the draft Release body back/);
   assert.match(skill, /sync-updater-notes\.mjs/);
@@ -358,18 +377,14 @@ test("rejects the internal Windows updater in a public release", () => {
   );
 });
 
-test("requires Windows update metadata to reference the updater package", () => {
+test("requires Windows update metadata to reference the shared installer package", () => {
   const fixture = releaseFixture();
-  const installer = fixture.releaseAssets.find(
-    (asset) =>
-      asset.name === `Mine-Mail_${version}_windows-x64-installer.exe`,
-  );
   fixture.manifest.platforms["windows-x86_64"].url =
-    installer.browser_download_url;
+    fixture.manifest.platforms["darwin-aarch64"].url;
 
   assert.throws(
     () => validateReleaseAssets(fixture),
-    /windows-x86_64 must reference .*_windows-x64-updater\.exe/,
+    /windows-x86_64 must reference .*_windows-x64-installer\.exe/,
   );
 });
 

@@ -973,6 +973,22 @@ existing visual system normally changes this document rather than `DESIGN.md`.
   Their idempotent setup and discovery-only verification contract lives in
   `MCP.md`.
 
+## Windows installation
+
+- Windows 11 x64 publishes one native NSIS executable for both first installation
+  and application updates. It installs for the current user, supports an explicit
+  destination directory, and retains Tauri's maintained upgrade, shortcut,
+  WebView2, silent-install, uninstall, and updater behavior.
+- The interactive finish page offers **安装完成后打开 Mine Mail** and **创建桌面
+  快捷方式**, both selected by default, plus **开机时启动 Mine Mail**, which is
+  off on a fresh installation. The autostart option uses the same per-user entry
+  and `--background` argument as the application setting.
+- A passive, silent, or application-update install never enables, disables, or
+  resets autostart. An interactive upgrade reflects the effective current
+  registration, including a Task Manager override, and may change it only through
+  the finish-page checkbox. A full uninstall removes Mine Mail's autostart
+  registration.
+
 ## Application updates
 
 - Update checks are user-initiated. Mine Mail never silently downloads or

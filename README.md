@@ -45,17 +45,17 @@ Apple Silicon Mac，以及 Linux x64 发布。各平台安装包由统一发布�
 1. 打开 [Mine Mail 最新版本](https://github.com/Tantless/mine-mail/releases/latest)，
    阅读发行说明并下载与你的系统匹配的安装包：
 
-   - Windows 11 x64（AMD/Intel 64 位处理器）：优先下载品牌安装器
-     `Mine-Mail_<版本号>_windows-x64-installer.exe`。名称以
-     `_windows-x64-updater.exe` 结尾的文件仅供 Mine Mail 应用内自动更新，
-     首次安装无需手动下载或运行它。
+   - Windows 11 x64（AMD/Intel 64 位处理器）：下载原生 NSIS 安装包
+     `Mine-Mail_<版本号>_windows-x64-installer.exe`。首次安装和应用内更新
+     使用同一份经过签名验证的安装包。
    - macOS 14+ Apple Silicon：`Mine.Mail_<版本号>_aarch64.dmg`
    - Linux x64：Ubuntu/Debian 用户优先选择
      `Mine.Mail_<版本号>_amd64.deb`；其他现代发行版可使用免安装的
      `Mine.Mail_<版本号>_amd64.AppImage`
 
-2. 退出正在运行的旧版本，然后运行安装包。Windows 安装向导支持选择安装目录；
-   macOS 将 Mine Mail 拖入“应用程序”，Linux 按所选包格式完成安装。
+2. 退出正在运行的旧版本，然后运行安装包。Windows 原生安装向导支持选择安装
+   目录，并可在完成页选择桌面快捷方式、安装后打开和开机启动；macOS 将 Mine
+   Mail 拖入“应用程序”，Linux 按所选包格式完成安装。
 3. 启动 Mine Mail，进入“设置 → 邮箱账户 → 添加邮箱”：
 
    - 163 邮箱和 QQ 邮箱使用完整邮箱地址和客户端授权码，不要填写网页登录密码。

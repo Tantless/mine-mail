@@ -51,8 +51,7 @@ CI configuration, and a clean target device before checking it.
   payload, and bootstrap component with the durable publisher identity.
 - [ ] Keep beta and stable update channels separate.
 - [ ] Verify updater manifests use version-pinned public artifacts and point to
-  the dedicated Windows updater payload, not the recommended first-install
-  package.
+  the same signed native NSIS package published for Windows installation.
 - [ ] Test signed update success plus interruption, offline, invalid signature,
   disk-full, migration, skipped-version, rollback, and emergency withdrawal.
 - [ ] Publish expected publisher identities and artifact SHA-256 values.

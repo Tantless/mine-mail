@@ -42,24 +42,26 @@ export function configureWindowsUpdater({
 
   const version = tag.slice(1);
   const generatedName = `Mine.Mail_${version}_x64-setup.exe`;
-  const updaterName = `Mine-Mail_${version}_windows-x64-updater.exe`;
-  const updaterAsset = releaseAssets.find((asset) => asset?.name === updaterName);
-  if (!updaterAsset) {
-    throw new Error(`Release ${tag} is missing ${updaterName}.`);
+  const installerName = `Mine-Mail_${version}_windows-x64-installer.exe`;
+  const installerAsset = releaseAssets.find(
+    (asset) => asset?.name === installerName,
+  );
+  if (!installerAsset) {
+    throw new Error(`Release ${tag} is missing ${installerName}.`);
   }
 
   const allowedSourceAssets = releaseAssets.filter(
-    (asset) => asset?.name === generatedName || asset?.name === updaterName,
+    (asset) => asset?.name === generatedName || asset?.name === installerName,
   );
   const allowedSourceUrls = new Set(
     allowedSourceAssets.flatMap((asset) =>
       assetUrls({ asset, repository, tag }),
     ),
   );
-  const updaterUrl = releaseAssetDownloadUrl({
+  const installerUrl = releaseAssetDownloadUrl({
     repository,
     tag,
-    assetName: updaterName,
+    assetName: installerName,
   });
 
   const platforms = { ...manifest.platforms };
@@ -71,10 +73,10 @@ export function configureWindowsUpdater({
     const currentUrl = normalizedUrl(entry.url, `${platform} update URL`);
     if (!allowedSourceUrls.has(currentUrl)) {
       throw new Error(
-        `${platform} must originate from the generated or dedicated Windows updater asset.`,
+        `${platform} must originate from the generated or public Windows installer asset.`,
       );
     }
-    platforms[platform] = { ...entry, url: updaterUrl };
+    platforms[platform] = { ...entry, url: installerUrl };
   }
 
   return { ...manifest, platforms };
@@ -100,5 +102,5 @@ if (isMain) {
     tag: process.env.RELEASE_TAG,
   });
   fs.writeFileSync(manifestPath, `${JSON.stringify(configured, null, 2)}\n`);
-  console.log("Configured Windows updates to use the dedicated Tauri package.");
+  console.log("Configured Windows updates to use the public native NSIS installer.");
 }

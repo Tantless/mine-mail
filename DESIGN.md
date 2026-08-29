@@ -68,6 +68,10 @@ Mine Mail is quiet, atmospheric, compact, and content-first.
   must support both the near-solid minimal material and wallpaper-backed material.
 - External brands, avatars, sender HTML, wallpaper pixels, and platform-owned
   surfaces remain outside theme recoloring.
+- The Windows setup wizard is a platform-native NSIS surface. Keep its default
+  geometry and system controls; do not wrap or skin it with a Mine Mail WebView,
+  branded background, custom palette, or app-owned window chrome. The executable
+  icon may retain the Mine Mail identity.
 - Product icons use Phosphor Icons. Do not substitute emoji, text glyphs,
   hand-drawn CSS, or one-off SVG icons.
 - Avatars use local artwork or deterministic initials. Preserve source

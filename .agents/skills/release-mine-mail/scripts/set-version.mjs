@@ -85,18 +85,6 @@ const fields = [
     file: "web/src-tauri/tauri.conf.json",
     pattern: /("version"\s*:\s*")([^"]+)(")/,
   },
-  {
-    label: "installer preview version",
-    file: "installer/windows/src/installerState.js",
-    pattern:
-      /(export function defaultPreviewInfo\(\)[\s\S]*?version:\s*")([^"]+)(")/,
-  },
-  {
-    label: "installer preview test version",
-    file: "installer/windows/src/installerState.test.js",
-    pattern:
-      /(expect\(defaultPreviewInfo\(\)\)\.toMatchObject\(\{[\s\S]*?version:\s*")([^"]+)(")/,
-  },
 ];
 
 const currentVersions = fields.map((field) => {

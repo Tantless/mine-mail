@@ -131,7 +131,7 @@ jobs:
     strategy:
       fail-fast: false
       # tauri-action merges each platform into latest.json. The publish job
-      # redirects Windows to the explicitly named Tauri updater and validates
+      # redirects Windows to the explicitly named shared NSIS package and validates
       # every required platform before making the draft public.
       max-parallel: 2
       matrix:
@@ -202,8 +202,7 @@ jobs:
           releaseBody: |
             ## 下载与系统要求
 
-            - **Windows 11 x64（AMD/Intel 64 位，推荐首次安装）**：`Mine-Mail_${{ needs.prepare-release.outputs.version }}_windows-x64-installer.exe`
-            - **Windows 11 x64（应用内自动更新专用）**：`Mine-Mail_${{ needs.prepare-release.outputs.version }}_windows-x64-updater.exe`；普通用户无需手动下载或运行
+            - **Windows 11 x64（AMD/Intel 64 位）**：`Mine-Mail_${{ needs.prepare-release.outputs.version }}_windows-x64-installer.exe`
             - **macOS 14+ Apple Silicon（首次安装）**：`Mine.Mail_${{ needs.prepare-release.outputs.version }}_aarch64.dmg`
             - **macOS 14+ Apple Silicon（应用内自动更新专用）**：`Mine.Mail_${{ needs.prepare-release.outputs.version }}_aarch64.app.tar.gz`；普通用户无需手动下载或解压
             - **Linux x64**：Ubuntu/Debian 使用 `Mine.Mail_${{ needs.prepare-release.outputs.version }}_amd64.deb`，其他现代发行版可使用 `Mine.Mail_${{ needs.prepare-release.outputs.version }}_amd64.AppImage`
@@ -228,9 +227,7 @@ jobs:
         with:
           node-version: "24"
           cache: npm
-          cache-dependency-path: |
-            web/package-lock.json
-            installer/windows/package-lock.json
+          cache-dependency-path: web/package-lock.json
 
       - name: Install Rust 1.97
         uses: dtolnay/rust-toolchain@1.97.0
@@ -238,21 +235,11 @@ jobs:
       - name: Cache Rust dependencies
         uses: swatinem/rust-cache@v2
         with:
-          workspaces: |
-            ./web/src-tauri -> target
-            ./installer/windows/src-tauri -> target
+          workspaces: "./web/src-tauri -> target"
 
       - name: Install Mine Mail frontend dependencies
         working-directory: web
         run: npm ci
-
-      - name: Install installer frontend dependencies
-        working-directory: installer/windows
-        run: npm ci
-
-      - name: Test branded installer frontend
-        working-directory: installer/windows
-        run: npm test
 
       - name: Restore Gmail OAuth build configuration
         shell: pwsh
@@ -266,7 +253,7 @@ jobs:
           $path = Join-Path $env:GITHUB_WORKSPACE "web/src-tauri/google-oauth-client.json"
           [IO.File]::WriteAllBytes($path, $bytes)
 
-      - name: Build updater bundles and publish GitHub Release assets
+      - name: Build native NSIS package and publish draft assets
         uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -279,8 +266,7 @@ jobs:
           releaseBody: |
             ## 下载与系统要求
 
-            - **Windows 11 x64（AMD/Intel 64 位，推荐首次安装）**：`Mine-Mail_${{ needs.prepare-release.outputs.version }}_windows-x64-installer.exe`
-            - **Windows 11 x64（应用内自动更新专用）**：`Mine-Mail_${{ needs.prepare-release.outputs.version }}_windows-x64-updater.exe`；普通用户无需手动下载或运行
+            - **Windows 11 x64（AMD/Intel 64 位）**：`Mine-Mail_${{ needs.prepare-release.outputs.version }}_windows-x64-installer.exe`
             - **macOS 14+ Apple Silicon（首次安装）**：`Mine.Mail_${{ needs.prepare-release.outputs.version }}_aarch64.dmg`
             - **macOS 14+ Apple Silicon（应用内自动更新专用）**：`Mine.Mail_${{ needs.prepare-release.outputs.version }}_aarch64.app.tar.gz`；普通用户无需手动下载或解压
             - **Linux x64**：Ubuntu/Debian 使用 `Mine.Mail_${{ needs.prepare-release.outputs.version }}_amd64.deb`，其他现代发行版可使用 `Mine.Mail_${{ needs.prepare-release.outputs.version }}_amd64.AppImage`
@@ -292,7 +278,7 @@ jobs:
           uploadUpdaterSignatures: false
           args: "--bundles nsis"
 
-      - name: Build distinctly named Windows installer and updater packages
+      - name: Prepare directly named Windows installer
         shell: pwsh
         run: |
           $version = $env:GITHUB_REF_NAME.Substring(1)
@@ -302,45 +288,38 @@ jobs:
             Sort-Object LastWriteTime -Descending |
             Select-Object -First 1
           if ($null -eq $payload) {
-            throw "The internal NSIS payload was not produced."
+            throw "The native NSIS installer was not produced."
           }
 
-          & .\installer\windows\scripts\build-release.ps1 `
-            -PayloadPath $payload.FullName `
-            -Version $version
-
-          $assetDirectory = "installer/windows/release-assets"
-          $updaterName = "Mine-Mail_${version}_windows-x64-updater.exe"
+          $assetDirectory = "web/src-tauri/target/release/bundle/nsis-public"
+          New-Item -ItemType Directory -Path $assetDirectory -Force | Out-Null
+          $installerName = "Mine-Mail_${version}_windows-x64-installer.exe"
           Copy-Item `
             -LiteralPath $payload.FullName `
-            -Destination (Join-Path $assetDirectory $updaterName) `
+            -Destination (Join-Path $assetDirectory $installerName) `
             -Force
 
-          $expectedNames = @(
-            "Mine-Mail_${version}_windows-x64-installer.exe",
-            $updaterName
-          )
           $actualNames = @(
             Get-ChildItem -LiteralPath $assetDirectory -Filter "*.exe" -File |
               ForEach-Object Name |
               Sort-Object
           )
-          if (Compare-Object ($expectedNames | Sort-Object) $actualNames) {
-            throw "Expected the distinctly named Windows installer and updater packages."
+          if ($actualNames.Count -ne 1 -or $actualNames[0] -ne $installerName) {
+            throw "Expected exactly one directly named native Windows installer."
           }
 
-      - name: Upload Windows installer and updater packages
+      - name: Upload Windows installer
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $assets = Get-ChildItem `
-            -LiteralPath "installer/windows/release-assets" `
+            -LiteralPath "web/src-tauri/target/release/bundle/nsis-public" `
             -Filter "*.exe" `
             -File |
             ForEach-Object FullName
-          if ($assets.Count -ne 2) {
-            throw "Expected the branded installer and dedicated updater executable."
+          if ($assets.Count -ne 1) {
+            throw "Expected one native Windows installer executable."
           }
           $arguments = @(
             "release",
@@ -377,7 +356,7 @@ jobs:
           remote_manifest_dir="$(mktemp -d)"
           trap 'rm -rf "$manifest_dir" "$remote_manifest_dir"' EXIT
           version="${RELEASE_TAG#v}"
-          generated_updater="Mine.Mail_${version}_x64-setup.exe"
+          generated_windows_package="Mine.Mail_${version}_x64-setup.exe"
           release_id="$(
             gh release view "$RELEASE_TAG" \
               --repo "$GITHUB_REPOSITORY" \
@@ -397,7 +376,7 @@ jobs:
           node .github/scripts/normalize-updater-manifest.mjs \
             "$manifest_dir/latest.json" \
             "$manifest_dir/release-assets.json"
-          jq --arg generated "$generated_updater" \
+          jq --arg generated "$generated_windows_package" \
             '[.[] | select(.name != $generated)]' \
             "$manifest_dir/release-assets.json" \
             > "$manifest_dir/public-release-assets.json"
@@ -416,10 +395,10 @@ jobs:
           node .github/scripts/validate-release-assets.mjs \
             "$remote_manifest_dir/latest.json" \
             "$manifest_dir/public-release-assets.json"
-          if jq -e --arg name "$generated_updater" \
+          if jq -e --arg name "$generated_windows_package" \
             'any(.[]; .name == $name)' \
             "$manifest_dir/release-assets.json" >/dev/null; then
-            gh release delete-asset "$RELEASE_TAG" "$generated_updater" \
+            gh release delete-asset "$RELEASE_TAG" "$generated_windows_package" \
               --repo "$GITHUB_REPOSITORY" \
               --yes
           fi

@@ -64,12 +64,9 @@
     },
     "windows": {
       "nsis": {
+        "template": "windows/nsis/installer.nsi",
         "installerIcon": "icons/icon.ico",
         "uninstallerIcon": "icons/icon.ico",
-        "headerImage": "windows/nsis/assets/header.bmp",
-        "sidebarImage": "windows/nsis/assets/sidebar.bmp",
-        "uninstallerHeaderImage": "windows/nsis/assets/header.bmp",
-        "installerHooks": "windows/nsis/hooks.nsh",
         "installMode": "currentUser",
         "languages": [
           "SimpChinese"

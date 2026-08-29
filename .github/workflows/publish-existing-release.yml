@@ -65,7 +65,7 @@ jobs:
           remote_manifest_dir="$(mktemp -d)"
           trap 'rm -rf "$manifest_dir" "$remote_manifest_dir"' EXIT
           version="${RELEASE_TAG#v}"
-          generated_updater="Mine.Mail_${version}_x64-setup.exe"
+          generated_windows_package="Mine.Mail_${version}_x64-setup.exe"
           release_id="$(
             gh release view "$RELEASE_TAG" \
               --repo "$GITHUB_REPOSITORY" \
@@ -93,7 +93,7 @@ jobs:
           node .github/scripts/sync-updater-notes.mjs \
             "$manifest_dir/latest.json" \
             "$manifest_dir/release-notes.md"
-          jq --arg generated "$generated_updater" \
+          jq --arg generated "$generated_windows_package" \
             '[.[] | select(.name != $generated)]' \
             "$manifest_dir/release-assets.json" \
             > "$manifest_dir/public-release-assets.json"
@@ -114,10 +114,10 @@ jobs:
             "$remote_manifest_dir/latest.json" \
             "$manifest_dir/public-release-assets.json" \
             "$manifest_dir/release-notes.md"
-          if jq -e --arg name "$generated_updater" \
+          if jq -e --arg name "$generated_windows_package" \
             'any(.[]; .name == $name)' \
             "$manifest_dir/release-assets.json" >/dev/null; then
-            gh release delete-asset "$RELEASE_TAG" "$generated_updater" \
+            gh release delete-asset "$RELEASE_TAG" "$generated_windows_package" \
               --repo "$GITHUB_REPOSITORY" \
               --yes
           fi

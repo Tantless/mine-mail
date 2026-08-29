@@ -57,11 +57,9 @@ The script updates and cross-checks only these release-owned files:
 - `web/src-tauri/Cargo.toml`
 - `web/src-tauri/Cargo.lock`
 - `web/src-tauri/tauri.conf.json`
-- `installer/windows/src/installerState.js`
-- `installer/windows/src/installerState.test.js`
 
 Run `git diff --check` and inspect the complete diff. Require exactly the
-expected seven files and version-only changes. Use the script with `--check`
+expected five files and version-only changes. Use the script with `--check`
 afterward when an extra consistency check is useful:
 
 ```text
@@ -84,15 +82,14 @@ node .agents/skills/release-mine-mail/scripts/set-version.mjs vX.Y.Z --check
 
 ## 下载与系统要求
 
-- **Windows 11 x64（AMD/Intel 64 位，推荐首次安装）**：`Mine-Mail_X.Y.Z_windows-x64-installer.exe`
-- **Windows 11 x64（应用内自动更新专用）**：`Mine-Mail_X.Y.Z_windows-x64-updater.exe`；普通用户无需手动下载或运行
+- **Windows 11 x64（AMD/Intel 64 位）**：`Mine-Mail_X.Y.Z_windows-x64-installer.exe`
 - **macOS 14+ Apple Silicon（首次安装）**：`Mine.Mail_X.Y.Z_aarch64.dmg`
 - **macOS 14+ Apple Silicon（应用内自动更新专用）**：`Mine.Mail_X.Y.Z_aarch64.app.tar.gz`；普通用户无需手动下载或解压
 - **Linux x64**：Ubuntu/Debian 使用 `Mine.Mail_X.Y.Z_amd64.deb`，其他现代发行版可使用 `Mine.Mail_X.Y.Z_amd64.AppImage`
 
 ## 应用内更新
 
-已安装 Mine Mail 的用户可在设置中检查更新。确认后由 Tauri 下载已签名的专用更新包，下载完成后自动安装并重启。
+已安装 Mine Mail 的用户可在设置中检查更新。确认后由 Tauri 下载同一份已签名的原生 NSIS 安装包，下载完成后自动安装并重启。
 ```
 
 3. Replace `X.Y.Z` with the exact target version. Do not claim unsupported
@@ -108,7 +105,6 @@ Run all repository release checks after the version change:
 cargo test
 cd web && npm test -- --run && npm run build && npm run verify:production-bundle
 cd web/src-tauri && cargo test && cargo check
-cd installer/windows && npm test
 ```
 
 Adapt command separators to the active shell. Independent checks may run in
@@ -118,7 +114,7 @@ failure.
 
 ### 5. Commit the release
 
-1. Stage only the seven expected version files with explicit paths.
+1. Stage only the five expected version files with explicit paths.
 2. Inspect `git diff --cached --check`, the staged stat, names, and full staged
    diff.
 3. Commit with the exact subject:
@@ -158,8 +154,8 @@ rewrite anything, and report the exact remote error.
    local release commit.
 3. Observe the tag-triggered Release workflow. Require it to succeed and leave
    the GitHub Release as a draft; do not publish or claim publication yet.
-4. Inspect the draft asset names. Require both distinctly named Windows files,
-   every documented macOS/Linux file, and `latest.json`.
+4. Inspect the draft asset names. Require the directly named native Windows
+   installer, every documented macOS/Linux file, and `latest.json`.
 5. After CI can no longer overwrite the body or assets, update the draft GitHub
    Release with the temporary notes file, for example:
 
@@ -168,15 +164,15 @@ gh release edit vX.Y.Z --repo Tantless/mine-mail --notes-file <temporary-notes-f
 ```
 
 6. Read the draft Release body back into a UTF-8 temporary file and require the
-   exact installer and updater names, the Windows recommendation, all
-   supported-system labels, and the curated change summary.
+   exact Windows installer name, all supported-system labels, and the curated
+   change summary.
 7. Download `latest.json` and the draft asset list into a temporary directory.
    Run `.github/scripts/sync-updater-notes.mjs` with the manifest and the
    read-back Release body, then run `.github/scripts/validate-release-assets.mjs`
    with the synchronized manifest, asset list, and Release body. Require
    `latest.json.notes` to equal only the unique `## 本次更新` section and require
-   both Windows platform entries to reference
-   `Mine-Mail_X.Y.Z_windows-x64-updater.exe`, never the branded installer.
+   both Windows platform entries to reference the shared native package
+   `Mine-Mail_X.Y.Z_windows-x64-installer.exe`.
 8. Upload the synchronized `latest.json` with `gh release upload --clobber`,
    download it again into a separate temporary directory, compare it byte for
    byte with the local synchronized manifest, and rerun the same asset and notes
