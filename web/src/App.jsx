@@ -4308,7 +4308,11 @@ export function App({ appUpdateClient } = {}) {
         const draftsUnlisten = await mailApi.onMailEvent(
           "mail:drafts-updated",
           (event) => {
-            const progress = mailboxProgress(event?.payload || {});
+            const payload = event?.payload || {};
+            const targetAccountId =
+              eventAccountId(payload) || activeAccountIdRef.current;
+            if (targetAccountId !== activeAccountIdRef.current) return;
+            const progress = mailboxProgress(payload);
             updateMailboxLoadState("drafts", (current) => {
               if (
                 !progress.complete &&
@@ -4323,8 +4327,9 @@ export function App({ appUpdateClient } = {}) {
                 total: progress.total,
               };
             });
+            if (!progress.complete) return;
             void Promise.all([
-              refreshDrafts({ preserveSyncing: !progress.complete }),
+              refreshDrafts(),
               refreshOutbox(),
             ]).catch((error) =>
               reportEventError(error, "草稿或发件队列刷新失败"),
@@ -6547,7 +6552,6 @@ export function App({ appUpdateClient } = {}) {
       } else if (folder === "drafts") {
         const report = await mailApi.syncDrafts();
         synchronizedCount = synchronizedMessageCount(report);
-        await Promise.all([refreshDrafts(), refreshOutbox()]);
       } else if (folder === "outbox") {
         const [, refreshedOutbox] = await Promise.all([
           refreshDrafts(),

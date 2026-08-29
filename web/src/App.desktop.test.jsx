@@ -1578,6 +1578,40 @@ describe("Mine Mail desktop state bridge", () => {
     });
   });
 
+  it("refreshes drafts once when a manual draft sync emits its terminal event", async () => {
+    render(<App />);
+    await screen.findAllByText("First mail");
+    await waitFor(() =>
+      expect(desktop.listeners.has("mail:drafts-updated")).toBe(true),
+    );
+    await userEvent.click(screen.getByRole("button", { name: /草稿/ }));
+    const draftsCallsBeforeSync = desktop.mailApi.listDrafts.mock.calls.length;
+    const outboxCallsBeforeSync = desktop.mailApi.listOutbox.mock.calls.length;
+    desktop.mailApi.syncDrafts.mockImplementation(async () => {
+      desktop.listeners.get("mail:drafts-updated")?.({
+        payload: {
+          account_id: "desktop-account",
+          completed: 0,
+          total: 0,
+          is_complete: true,
+        },
+      });
+      return { localTotal: 0 };
+    });
+
+    await userEvent.click(screen.getByRole("button", { name: "同步草稿" }));
+
+    await waitFor(() => {
+      expect(desktop.mailApi.syncDrafts).toHaveBeenCalledOnce();
+      expect(desktop.mailApi.listDrafts).toHaveBeenCalledTimes(
+        draftsCallsBeforeSync + 1,
+      );
+      expect(desktop.mailApi.listOutbox).toHaveBeenCalledTimes(
+        outboxCallsBeforeSync + 1,
+      );
+    });
+  });
+
   it("shows a synchronized Sent preview without selecting the message", async () => {
     Object.defineProperty(window, "innerWidth", {
       configurable: true,
@@ -1758,6 +1792,26 @@ describe("Mine Mail desktop state bridge", () => {
     ]);
     const draftsCallsBeforeProgress =
       desktop.mailApi.listDrafts.mock.calls.length;
+    const outboxCallsBeforeProgress =
+      desktop.mailApi.listOutbox.mock.calls.length;
+    await act(async () => {
+      desktop.listeners.get("mail:drafts-updated")?.({
+        payload: {
+          account_id: "inactive-account",
+          completed: 20,
+          total: 20,
+          is_complete: true,
+        },
+      });
+      await Promise.resolve();
+    });
+    expect(desktop.mailApi.listDrafts).toHaveBeenCalledTimes(
+      draftsCallsBeforeProgress,
+    );
+    expect(desktop.mailApi.listOutbox).toHaveBeenCalledTimes(
+      outboxCallsBeforeProgress,
+    );
+
     await act(async () => {
       desktop.listeners.get("mail:drafts-updated")?.({
         payload: {
@@ -1767,17 +1821,35 @@ describe("Mine Mail desktop state bridge", () => {
           is_complete: false,
         },
       });
+      await Promise.resolve();
     });
-    await waitFor(() =>
-      expect(desktop.mailApi.listDrafts.mock.calls.length).toBeGreaterThan(
-        draftsCallsBeforeProgress,
-      ),
+    expect(desktop.mailApi.listDrafts).toHaveBeenCalledTimes(
+      draftsCallsBeforeProgress,
     );
+    expect(desktop.mailApi.listOutbox).toHaveBeenCalledTimes(
+      outboxCallsBeforeProgress,
+    );
+
+    await act(async () => {
+      desktop.listeners.get("mail:drafts-updated")?.({
+        payload: {
+          account_id: "desktop-account",
+          completed: 20,
+          total: 20,
+          is_complete: true,
+        },
+      });
+    });
+    await waitFor(() => {
+      expect(desktop.mailApi.listDrafts).toHaveBeenCalledTimes(
+        draftsCallsBeforeProgress + 1,
+      );
+      expect(desktop.mailApi.listOutbox).toHaveBeenCalledTimes(
+        outboxCallsBeforeProgress + 1,
+      );
+    });
     await userEvent.click(screen.getByRole("button", { name: /草稿/ }));
     expect(await screen.findByText("Progress draft")).toBeTruthy();
-    expect(
-      screen.queryByText("正在同步草稿，已加载 10/20 封"),
-    ).toBeNull();
   });
 
   it("updates zero-item sync progress without rereading the visible mailbox", async () => {
