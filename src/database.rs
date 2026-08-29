@@ -63,9 +63,16 @@ const CONTACT_MESSAGE_SUMMARY_COLUMNS: &str = "id, account_id, mailbox, uid, mes
 const DRAFT_COLUMNS: &str = "id, account_id, to_json, cc_json, bcc_json, subject, \
     body_text, compose_format_json, reply_context_json, status, remote_mailbox, remote_uid, \
     created_at, updated_at, raw_rfc822, local_version, has_unsupported_content";
+const DRAFT_SUMMARY_COLUMNS: &str = "id, account_id, to_json, cc_json, bcc_json, subject, \
+    body_text, compose_format_json, reply_context_json, status, remote_mailbox, remote_uid, \
+    created_at, updated_at, X'', local_version, has_unsupported_content";
 const DRAFT_SYNC_COLUMNS: &str = "id, account_id, to_json, cc_json, bcc_json, subject, \
     body_text, compose_format_json, reply_context_json, status, remote_mailbox, remote_uid, \
     created_at, updated_at, raw_rfc822, local_version, has_unsupported_content, revision, synced_revision, \
+    remote_uid_validity, is_deleted";
+const DRAFT_SYNC_SUMMARY_COLUMNS: &str = "id, account_id, to_json, cc_json, bcc_json, subject, \
+    body_text, compose_format_json, reply_context_json, status, remote_mailbox, remote_uid, \
+    created_at, updated_at, X'', local_version, has_unsupported_content, revision, synced_revision, \
     remote_uid_validity, is_deleted";
 const DRAFT_VERSION_SNAPSHOT_COLUMNS: &str = "account_id, draft_id, draft_local_version, \
     protocol_revision, to_json, cc_json, bcc_json, subject, body_text, compose_format_json, \
@@ -4311,12 +4318,22 @@ impl Repository {
         query_active_drafts(&connection, account_id)
     }
 
+    pub(crate) fn count_active_drafts(&self, account_id: &str) -> Result<usize> {
+        let connection = self.connection()?;
+        let count: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM drafts WHERE account_id = ?1 AND is_deleted = 0",
+            params![account_id],
+            |row| row.get(0),
+        )?;
+        Ok(usize::try_from(count).unwrap_or(usize::MAX))
+    }
+
     /// Loads the complete active-draft aggregates with one connection and a
     /// fixed number of set-based queries. This keeps the IPC list path from
     /// opening three additional SQLite connections for every draft.
     pub(crate) fn list_draft_dtos(&self, account_id: &str) -> Result<Vec<DraftDto>> {
         let connection = self.connection()?;
-        let drafts = query_active_drafts(&connection, account_id)?;
+        let drafts = query_active_draft_summaries(&connection, account_id)?;
         let mut attachments_by_draft: HashMap<String, Vec<DraftAttachmentMeta>> = HashMap::new();
         {
             let mut statement = connection.prepare(
@@ -4464,7 +4481,7 @@ impl Repository {
     pub(crate) fn list_draft_records(&self, account_id: &str) -> Result<Vec<DraftRecord>> {
         let connection = self.connection()?;
         let sql = format!(
-            "SELECT {DRAFT_SYNC_COLUMNS} FROM drafts
+            "SELECT {DRAFT_SYNC_SUMMARY_COLUMNS} FROM drafts
              WHERE account_id = ?1 ORDER BY updated_at DESC, id DESC"
         );
         let mut statement = connection.prepare(&sql)?;
@@ -10395,6 +10412,19 @@ fn query_active_drafts(connection: &Connection, account_id: &str) -> Result<Vec<
         .map_err(Into::into)
 }
 
+fn query_active_draft_summaries(connection: &Connection, account_id: &str) -> Result<Vec<Draft>> {
+    let sql = format!(
+        "SELECT {DRAFT_SUMMARY_COLUMNS} FROM drafts
+         WHERE account_id = ?1 AND is_deleted = 0
+         ORDER BY updated_at DESC, id DESC"
+    );
+    let mut statement = connection.prepare(&sql)?;
+    statement
+        .query_map(params![account_id], row_to_draft)?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(Into::into)
+}
+
 fn row_to_draft(row: &Row<'_>) -> rusqlite::Result<Draft> {
     let compose_format_json: String = row.get(7)?;
     let reply_context_json: Option<String> = row.get(8)?;
@@ -11387,6 +11417,7 @@ mod tests {
             .find(|draft| draft.draft.id == first.draft.id)
             .expect("first aggregate");
         assert_eq!(first.draft.local_version, attached.local_version);
+        assert!(first.draft.raw_rfc822.is_empty());
         assert_eq!(first.attachments.len(), 1);
         assert_eq!(first.attachments[0].id, attachment.imported.id);
         assert_eq!(first.attachments[0].name, attachment.imported.name);
@@ -11401,6 +11432,30 @@ mod tests {
             .expect("second aggregate");
         assert!(second.attachments.is_empty());
         assert!(second.forward_context.is_none());
+        assert!(second.draft.raw_rfc822.is_empty());
+
+        let sync_summaries = repository
+            .list_draft_records(&account.account_id)
+            .expect("draft sync summaries");
+        assert!(
+            sync_summaries
+                .iter()
+                .all(|record| record.draft.raw_rfc822.is_empty())
+        );
+        assert_eq!(
+            repository
+                .get_draft_record(&first.draft.id)
+                .expect("complete draft on demand")
+                .draft
+                .raw_rfc822,
+            b"raw revision 1"
+        );
+        assert_eq!(
+            repository
+                .count_active_drafts(&account.account_id)
+                .expect("active draft count"),
+            2
+        );
     }
 
     fn clear_attachment_digest_as_legacy_fixture(
