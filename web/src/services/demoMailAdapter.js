@@ -1641,6 +1641,12 @@ function createDemoActions(
       );
     },
 
+    indexMailboxBodies(accountId, role, cursor) {
+      const page = demoMailboxPage(state, accountId, role, cursor, 20, null);
+      return { fetched: 0, alreadyCached: page.items.length, failed: false,
+        complete: !page.has_more_local, nextCursor: page.has_more_local ? page.next_cursor : null };
+    },
+
     loadOlderMailboxPage(accountId, role, cursor, pageSize, query) {
       return demoMailboxPage(
         state,

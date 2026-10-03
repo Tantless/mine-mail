@@ -826,6 +826,11 @@ function profileAvatarRequest(request) {
 }
 
 export const mailApi = {
+  async indexMailboxBodies(accountId, role, cursor = null) {
+    return isTauri
+      ? desktopInvoke("index_mailbox_bodies", { accountId, role, cursor })
+      : callDemo("indexMailboxBodies", accountId, role, cursor);
+  },
   async getAiConfig() {
     if (isTauri) {
       return normalizeAiConfig(await desktopInvoke("get_ai_config"));

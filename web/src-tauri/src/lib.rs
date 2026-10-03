@@ -3379,6 +3379,7 @@ pub fn run() {
             list_archive_folder_candidates,
             assign_archive_folder,
             list_mailbox_page,
+            mailbox_api::index_mailbox_bodies,
             load_older_mailbox_page,
             list_starred_mailbox_page,
             load_older_starred_mailbox_page,

@@ -235,6 +235,7 @@ export function MailList({
   onToggleStar = null,
   query = "",
   onQueryChange = null,
+  searchScope = null,
   filter = "all",
   onFilterChange = null,
   onOpenFilters = null,
@@ -457,7 +458,7 @@ export function MailList({
               }
               placeholder="搜索已同步邮件"
               aria-label="搜索邮件"
-              aria-description="范围：搜索已同步邮件"
+              aria-description={`范围：当前账户的${title}，已同步邮件信息和已缓存正文`}
             />
           </label>
         ) : null}
@@ -537,6 +538,7 @@ export function MailList({
           {hasVisibleTabs ? messageCount : null}
         </div>
         <SyncFeedbackRow feedback={visibleSyncFeedback} />
+        {query.trim() ? searchScope : null}
       </div>
 
       <div

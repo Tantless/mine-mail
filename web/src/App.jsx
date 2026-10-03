@@ -27,6 +27,7 @@ import {
 import { WindowTitlebar } from "./components/WindowTitlebar.jsx";
 import { Sidebar } from "./components/Sidebar.jsx";
 import { MailList } from "./components/MailList.jsx";
+import { SearchScope } from "./components/SearchScope.jsx";
 import { MessageView } from "./components/MessageView.jsx";
 import { ComposePanel } from "./components/ComposePanel.jsx";
 import { ConsequentialConfirmDialog } from "./components/ConsequentialConfirmDialog.jsx";
@@ -8522,6 +8523,13 @@ export function App({ appUpdateClient } = {}) {
                     }
                     query={query}
                     onQueryChange={setQuery}
+                    searchScope={<SearchScope key={`${activeAccountId}:${activeFolder}`}
+                      accountId={activeAccountId}
+                      accountLabel={accountStatus.accounts?.find((account) => account.accountId === activeAccountId)?.email}
+                      folder={activeFolder} folderLabel={folderLabels[activeFolder]}
+                      online={networkActionsAvailable}
+                      onIndexed={() => loadRemoteSearch({ accountId: activeAccountId, folder: activeFolder, searchQuery: query })}
+                    />}
                     filter={filter}
                     onFilterChange={setFilter}
                     onCollapse={

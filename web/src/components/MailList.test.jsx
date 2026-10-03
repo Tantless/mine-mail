@@ -303,7 +303,7 @@ describe("MailList controlled controls", () => {
     const search = screen.getByLabelText("搜索邮件");
     expect(search.placeholder).toBe("搜索已同步邮件");
     expect(search.getAttribute("aria-description")).toBe(
-      "范围：搜索已同步邮件",
+      "范围：当前账户的收件箱，已同步邮件信息和已缓存正文",
     );
 
     await user.type(search, "项目");

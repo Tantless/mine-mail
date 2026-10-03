@@ -2425,6 +2425,16 @@ html[data-surface="new-mail-notification"] #root {
   min-width: 0;
 }
 
+.mail-search-scope {
+  padding: 8px 16px;
+  color: var(--color-text-muted);
+  font-size: 12px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+
+.mail-search-scope p { margin: 0 0 6px; }
+
 .mcp-clients .settings-help-copy {
   margin: 0;
   color: var(--color-text-muted);

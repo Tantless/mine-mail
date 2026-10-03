@@ -237,6 +237,14 @@ existing visual system normally changes this document rather than `DESIGN.md`.
   account and folder and matches subject, From, To, Cc, preview, and any complete
   plain-text body currently in the bounded local body cache. It excludes Bcc and
   remote IMAP search. The interface labels the scope **搜索已同步邮件**.
+- While searching, show the active account/folder and explain that full-body
+  matches depend on the bounded cache and can decrease after cache eviction.
+  Inbox, Sent, Archive and Trash offer **补充正文索引（每批 20 封）** for already
+  synchronized rows. Each explicit click checks at most 20 rows, without marking
+  them read, then refreshes local results. Continuation requires another click;
+  failure retains fetched bodies and retries the same batch. Offline disables
+  hydration. Completing a pass does not claim remote full-mailbox coverage.
+  Starred directs users to the underlying folder; Drafts/Outbox stay local-only.
 - Body mode selection, sanitization, isolated HTML, remote content, reply history,
   and attachment parsing follow `MAIL_RENDERING.md`.
 - Remote-image policy is **自动加载 / 每次询问 / 始终阻止** and defaults to

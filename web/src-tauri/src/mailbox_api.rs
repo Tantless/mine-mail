@@ -606,6 +606,95 @@ pub(crate) async fn list_mailbox_page(
     .await
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BodyIndexBatchDto {
+    fetched: usize,
+    already_cached: usize,
+    failed: bool,
+    complete: bool,
+    next_cursor: Option<MessagePageCursor>,
+}
+
+async fn hydrate_index_batch<F, Fut>(items: &[(String, bool)], mut fetch: F) -> (usize, usize, bool)
+where
+    F: FnMut(String) -> Fut,
+    Fut: Future<Output = Result<(), ()>>,
+{
+    let (mut fetched, mut cached) = (0, 0);
+    for (id, body_cached) in items {
+        if *body_cached {
+            cached += 1;
+        } else if fetch(id.clone()).await.is_ok() {
+            fetched += 1;
+        } else {
+            return (fetched, cached, true);
+        }
+    }
+    (fetched, cached, false)
+}
+
+#[tauri::command]
+pub(crate) async fn index_mailbox_bodies(
+    backend: State<'_, BackendState>,
+    account: State<'_, AccountRuntime>,
+    account_id: String,
+    role: MailboxRole,
+    cursor: Option<String>,
+) -> CommandResult<BodyIndexBatchDto> {
+    diagnostics::command_async("index_mailbox_bodies", Fields::default(), async {
+        validate_account_id(&account_id)?;
+        validate_page_role(role)?;
+        let cursor = parse_cursor(cursor, false)?;
+        let local = backend.local_for(&account_id)?;
+        let page = local
+            .list_mailbox_page(&account_id, role, cursor.as_ref(), 20, None)
+            .map_err(safe_mail_error)?;
+        let items = page
+            .items
+            .iter()
+            .map(|item| (item.public_id.clone(), item.message.body_fetched))
+            .collect::<Vec<_>>();
+        let network = if items.iter().any(|(_, cached)| !cached) {
+            account
+                .refresh_oauth_backend_for(&backend, &account_id)
+                .await?;
+            Some(backend.network_for(&account_id)?)
+        } else {
+            None
+        };
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(45);
+        let (fetched, already_cached, failed) = hydrate_index_batch(&items, |id| {
+            let network = network.clone();
+            async move {
+                let Some(network) = network else {
+                    return Err(());
+                };
+                tokio::time::timeout_at(deadline, network.fetch_message_by_id(&id, false))
+                    .await
+                    .map_err(|_| ())?
+                    .map(|_| ())
+                    .map_err(|_| ())
+            }
+        })
+        .await;
+        Ok(BodyIndexBatchDto {
+            fetched,
+            already_cached,
+            failed,
+            complete: !failed && !page.has_more_local,
+            next_cursor: if failed {
+                cursor
+            } else if page.has_more_local {
+                page.next_cursor
+            } else {
+                None
+            },
+        })
+    })
+    .await
+}
+
 #[tauri::command]
 pub(crate) async fn load_older_mailbox_page(
     account: State<'_, AccountRuntime>,
@@ -1457,6 +1546,23 @@ pub(crate) async fn confirm_permanent_delete(
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn indexing_skips_cached_bodies_and_stops_at_the_first_failure() {
+        let items = vec![
+            ("cached".to_owned(), true),
+            ("first".to_owned(), false),
+            ("failed".to_owned(), false),
+            ("later".to_owned(), false),
+        ];
+        let mut requested = Vec::new();
+        let result = super::hydrate_index_batch(&items, |id| {
+            requested.push(id.clone());
+            async move { if id == "failed" { Err(()) } else { Ok(()) } }
+        })
+        .await;
+        assert_eq!(result, (1, 1, true));
+        assert_eq!(requested, ["first", "failed"]);
+    }
     use mine_mail::{
         AttachmentDisposition, AttachmentMeta, InboxMessage, MailAddress, MailboxCapability,
         MailboxCapabilityStatus, MailboxRole, MessageActionKind, MessageMutationErrorKind,
