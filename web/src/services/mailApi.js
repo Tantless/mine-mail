@@ -826,6 +826,17 @@ function profileAvatarRequest(request) {
 }
 
 export const mailApi = {
+  async batchMessageAction(accountId, messageIds, action) {
+    return isTauri
+      ? desktopInvoke("batch_message_action", { accountId, messageIds, action })
+      : callDemo("batchMessageAction", accountId, messageIds, action);
+  },
+
+  async cancelBatchMoves(accountId, operations) {
+    return isTauri
+      ? desktopInvoke("cancel_batch_moves", { accountId, operations })
+      : callDemo("cancelBatchMoves", accountId, operations);
+  },
   async indexMailboxBodies(accountId, role, cursor = null) {
     return isTauri
       ? desktopInvoke("index_mailbox_bodies", { accountId, role, cursor })

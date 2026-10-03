@@ -3380,6 +3380,8 @@ pub fn run() {
             assign_archive_folder,
             list_mailbox_page,
             mailbox_api::index_mailbox_bodies,
+            mailbox_api::batch_message_action,
+            mailbox_api::cancel_batch_moves,
             load_older_mailbox_page,
             list_starred_mailbox_page,
             load_older_starred_mailbox_page,

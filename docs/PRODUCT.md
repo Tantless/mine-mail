@@ -296,6 +296,20 @@ existing visual system normally changes this document rather than `DESIGN.md`.
   restore an unknown original mailbox.
 - Mark read/unread changes the IMAP `\Seen` state. It updates the row immediately
   and synchronizes without a reader-body banner.
+- Remote-mail lists offer **批量选择**, individual checkboxes and selection of
+  at most 100 currently loaded rows. Selection is scoped to account, folder,
+  search and filter; changing any of these clears it. Drafts/Outbox are excluded.
+  Bulk read/unread, Archive, Trash and move-to-Inbox use an explicit account ID
+  and the same durable queue as individual actions. Actions respect every
+  selected row's semantic role. Missing Archive/Trash follows the existing role
+  setup flow. No bulk permanent deletion is offered.
+- Batch results report saved and failed counts separately, retaining failed
+  selections for retry. Moving offers **撤销未同步的移动** for the latest batch:
+  cancel only a matching operation/revision still pending in the queued phase.
+  In-flight, changed and uncertain operations remain intact and are reported as
+  not canceled. This does not claim to restore an unknown original mailbox.
+  The explicit batch flush waits eight seconds; scheduled sync may start sooner.
+  Read/unread can be reversed with the corresponding bulk action.
 - Star, read/unread, Archive, move-to-Inbox, move-to-Trash, and permanent-delete
   intentions are written locally before network work. Restarting or going
   offline cannot silently lose them.

@@ -7,7 +7,7 @@ use mine_mail::{
     MessageMutationReceipt, MessagePage, MessagePageCursor, MessagePageItem,
     PendingMessageProjection, PermanentDeletePlan, RemoteHistoryState, SystemFlagMutationReceipt,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 
@@ -1398,6 +1398,124 @@ pub(crate) fn set_message_seen(
     })
 }
 
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum BatchAction {
+    Read,
+    Unread,
+    Archive,
+    Trash,
+    Inbox,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BatchItemDto {
+    message_id: String,
+    success: bool,
+    receipt: Option<MessageMutationReceipt>,
+}
+
+fn validate_batch_ids(ids: &[String]) -> CommandResult<()> {
+    if ids.is_empty() || ids.len() > 100 {
+        return Err("每批请选择 1 至 100 封邮件。".to_owned());
+    }
+    let mut unique = std::collections::HashSet::new();
+    for id in ids {
+        validate_message_id(id)?;
+        if !unique.insert(id) {
+            return Err("批量操作不能包含重复邮件。".to_owned());
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) fn batch_message_action(
+    app: AppHandle,
+    backend: State<'_, BackendState>,
+    account_id: String,
+    message_ids: Vec<String>,
+    action: BatchAction,
+) -> CommandResult<Vec<BatchItemDto>> {
+    diagnostics::command("batch_message_action", Fields::default(), || {
+        validate_account_id(&account_id)?;
+        validate_batch_ids(&message_ids)?;
+        let local = backend.local_for(&account_id)?;
+        let results = message_ids
+            .into_iter()
+            .map(|id| {
+                let result = match action {
+                    BatchAction::Read | BatchAction::Unread => local
+                        .set_message_seen(&id, matches!(action, BatchAction::Read))
+                        .map(|_| None),
+                    BatchAction::Archive => local.archive_message(&id).map(Some),
+                    BatchAction::Trash => local.move_message_to_trash(&id).map(Some),
+                    BatchAction::Inbox => local.move_message_to_inbox(&id).map(Some),
+                };
+                BatchItemDto {
+                    message_id: id,
+                    success: result.is_ok(),
+                    receipt: result.ok().flatten(),
+                }
+            })
+            .collect::<Vec<_>>();
+        diagnostics::info(
+            "message_batch_queued",
+            Fields::default()
+                .account(&account_id)
+                .operation("batch_message_action")
+                .failures(results.iter().filter(|item| !item.success).count()),
+        );
+        // The queue is already durable. Delay this explicit flush briefly to
+        // offer cancellation; a scheduled sync may still claim it sooner.
+        let account = account_id.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+            schedule_message_mutation_flush(&app, &account);
+        });
+        Ok(results)
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CancelMoveRequest {
+    operation_id: String,
+    revision: u64,
+}
+
+#[tauri::command]
+pub(crate) fn cancel_batch_moves(
+    backend: State<'_, BackendState>,
+    account_id: String,
+    operations: Vec<CancelMoveRequest>,
+) -> CommandResult<Vec<bool>> {
+    diagnostics::command("cancel_batch_moves", Fields::default(), || {
+        validate_account_id(&account_id)?;
+        if operations.is_empty()
+            || operations.len() > 100
+            || operations.iter().any(|item| {
+                item.operation_id.len() != 36
+                    || uuid::Uuid::parse_str(&item.operation_id).is_err()
+                    || item.revision == 0
+                    || item.revision > i64::MAX as u64
+            })
+        {
+            return Err("撤销请求无效，请刷新邮件列表。".to_owned());
+        }
+        let local = backend.local_for(&account_id)?;
+        operations
+            .iter()
+            .map(|item| {
+                local
+                    .cancel_pending_message_action(&item.operation_id, item.revision)
+                    .map_err(safe_mail_error)
+            })
+            .collect()
+    })
+}
+
 #[tauri::command]
 pub(crate) fn set_message_starred_by_id(
     app: AppHandle,
@@ -1546,6 +1664,15 @@ pub(crate) async fn confirm_permanent_delete(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn batches_reject_duplicate_invalid_and_unbounded_ids_before_mutation() {
+        let id = uuid::Uuid::new_v4().to_string();
+        assert!(super::validate_batch_ids(&[]).is_err());
+        assert!(super::validate_batch_ids(&["invalid".to_owned()]).is_err());
+        assert!(super::validate_batch_ids(&[id.clone(), id.clone()]).is_err());
+        assert!(super::validate_batch_ids(&vec![id.clone(); 101]).is_err());
+        assert!(super::validate_batch_ids(&[id]).is_ok());
+    }
     #[tokio::test]
     async fn indexing_skips_cached_bodies_and_stops_at_the_first_failure() {
         let items = vec![

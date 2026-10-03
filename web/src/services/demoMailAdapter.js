@@ -1717,6 +1717,32 @@ function createDemoActions(
       return demoSystemFlagMutation(state, messageId, "seen", seen);
     },
 
+    batchMessageAction(accountId, messageIds, action) {
+      requireDemoAccount(accountId);
+      if (!messageIds.length || messageIds.length > 100 || new Set(messageIds).size !== messageIds.length || !["read", "unread", "archive", "trash", "inbox"].includes(action)) throw new Error("批量操作请求无效");
+      return messageIds.map((messageId) => {
+        try {
+          if (["read", "unread"].includes(action)) {
+            demoSystemFlagMutation(state, messageId, "seen", action === "read");
+            return { messageId, success: true, receipt: null };
+          }
+          const receipt = demoMoveMessage(state, messageId, action, { archive: "archive", trash: "move_to_trash", inbox: "move_to_inbox" }[action]);
+          return { messageId, success: true, receipt };
+        } catch { return { messageId, success: false, receipt: null }; }
+      });
+    },
+
+    cancelBatchMoves(accountId, operations) {
+      requireDemoAccount(accountId);
+      return operations.map(({ operationId, revision }) => {
+        const message = state.messages.find((item) => item.pending_mutation?.operation_id === operationId && item.pending_mutation?.local_revision === revision);
+        if (!message || message.pending_mutation.status !== "pending") return false;
+        message.demo_role = message.pending_mutation.source_role;
+        delete message.pending_mutation;
+        return true;
+      });
+    },
+
     setMessageStarredById(messageId, starred) {
       return demoSystemFlagMutation(state, messageId, "flagged", starred);
     },

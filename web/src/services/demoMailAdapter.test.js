@@ -21,6 +21,19 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+it("keeps demo batch failures isolated and reverses the exact pending move", async () => {
+  const adapter = createAdapter();
+  const page = await adapter.listMailboxPage("demo-primary", "inbox", null, 20, null);
+  const id = page.items[0].id;
+  const results = await adapter.batchMessageAction("demo-primary", [id, "missing"], "trash");
+  expect(results.map((item) => item.success)).toEqual([true, false]);
+  expect((await adapter.listMailboxPage("demo-primary", "trash", null, 100, null)).items.some((item) => item.id === id)).toBe(true);
+  const receipt = results[0].receipt;
+  expect(await adapter.cancelBatchMoves("demo-primary", [{ operationId: receipt.operation_id, revision: receipt.local_revision }])).toEqual([true]);
+  expect((await adapter.listMailboxPage("demo-primary", "inbox", null, 100, null)).items.some((item) => item.id === id)).toBe(true);
+  expect(await adapter.cancelBatchMoves("demo-primary", [{ operationId: receipt.operation_id, revision: receipt.local_revision }])).toEqual([false]);
+});
+
 describe("demo AI provider defaults", () => {
   it("selects the first saved provider with a preferred model", async () => {
     const adapter = createAdapter();

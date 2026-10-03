@@ -2387,6 +2387,22 @@ impl Repository {
             .map_err(Into::into)
     }
 
+    /// Cancel only an exact ordinary intent before a worker claims it.
+    pub(crate) fn cancel_pending_message_action(
+        &self,
+        account_id: &str,
+        operation_id: &str,
+        revision: u64,
+    ) -> Result<bool> {
+        Ok(self.connection()?.execute(
+            "DELETE FROM pending_message_actions
+             WHERE account_id = ?1 AND operation_id = ?2 AND revision = ?3
+               AND status = 'pending' AND remote_phase = 'queued'
+               AND kind IN ('archive', 'move_to_inbox', 'move_to_trash')",
+            params![account_id, operation_id, u64_to_i64(revision)],
+        )? == 1)
+    }
+
     pub(crate) fn message_actions_requiring_reconciliation(
         &self,
         account_id: &str,
@@ -13110,6 +13126,123 @@ mod tests {
             params![uuid::Uuid::now_v7().to_string(), account.account_id],
         );
         assert!(invalid_insert.is_err());
+    }
+
+    #[test]
+    fn cancel_move_requires_matching_account_revision_and_unclaimed_state() {
+        let (_directory, repository, account) = setup();
+        initialize_mailbox(
+            &repository,
+            &account.account_id,
+            MailboxRole::Inbox,
+            "INBOX",
+            601,
+        );
+        initialize_mailbox(
+            &repository,
+            &account.account_id,
+            MailboxRole::Archive,
+            "Archive",
+            602,
+        );
+        let id = repository
+            .upsert_message(&message(&account.account_id, false))
+            .unwrap();
+        let queue = || {
+            repository
+                .queue_message_action_for_account(
+                    &account.account_id,
+                    id,
+                    MailboxRole::Inbox,
+                    MessageActionKind::Archive,
+                    Some(MailboxRole::Archive),
+                )
+                .unwrap()
+        };
+        let receipt = queue();
+        assert!(
+            !repository
+                .cancel_pending_message_action(
+                    "different-account",
+                    &receipt.operation_id,
+                    receipt.local_revision
+                )
+                .unwrap()
+        );
+        assert!(
+            !repository
+                .cancel_pending_message_action(
+                    &account.account_id,
+                    &receipt.operation_id,
+                    receipt.local_revision + 1
+                )
+                .unwrap()
+        );
+        assert!(
+            repository
+                .cancel_pending_message_action(
+                    &account.account_id,
+                    &receipt.operation_id,
+                    receipt.local_revision
+                )
+                .unwrap()
+        );
+        assert!(
+            repository
+                .claim_message_action(
+                    &account.account_id,
+                    &receipt.operation_id,
+                    receipt.local_revision
+                )
+                .unwrap()
+                .is_none()
+        );
+        assert!(repository.get_message(id).is_ok());
+        let claimed = queue();
+        repository
+            .claim_message_action(
+                &account.account_id,
+                &claimed.operation_id,
+                claimed.local_revision,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(
+            !repository
+                .cancel_pending_message_action(
+                    &account.account_id,
+                    &claimed.operation_id,
+                    claimed.local_revision
+                )
+                .unwrap()
+        );
+        repository
+            .advance_message_action_remote_phase(
+                &account.account_id,
+                &claimed.operation_id,
+                claimed.local_revision,
+                RemoteMutationPhase::Queued,
+                RemoteMutationPhase::TransferStarted,
+            )
+            .unwrap();
+        repository
+            .finalize_message_action(
+                &account.account_id,
+                &claimed.operation_id,
+                claimed.local_revision,
+                MutationStatus::OutcomeUnknown,
+                Some(MessageMutationErrorKind::NetworkUnavailable),
+            )
+            .unwrap();
+        assert!(
+            !repository
+                .cancel_pending_message_action(
+                    &account.account_id,
+                    &claimed.operation_id,
+                    claimed.local_revision
+                )
+                .unwrap()
+        );
     }
 
     #[test]

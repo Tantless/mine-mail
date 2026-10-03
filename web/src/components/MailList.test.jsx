@@ -58,6 +58,16 @@ function renderMailList(overrides = {}) {
 describe("MailList folder contracts", () => {
   afterEach(cleanup);
 
+  it("keeps bulk checkbox interaction separate from opening a message", async () => {
+    const onSelect = vi.fn();
+    const toggle = vi.fn();
+    renderMailList({ messages: [firstMessage], onSelect,
+      batch: { enabled: true, selected: [], count: 0, toggle, toggleAll: vi.fn(), allSelected: false } });
+    await userEvent.click(screen.getByRole("checkbox", { name: "选择邮件：项目进度" }));
+    expect(toggle).toHaveBeenCalledWith(firstMessage.id);
+    expect(onSelect).not.toHaveBeenCalled();
+  });
+
   it("exposes unread state, time, attachments and preview to the row reader", () => {
     const { rerenderMailList } = renderMailList({
       messages: [{ ...firstMessage, attachment_names: ["进度.pdf"] }],

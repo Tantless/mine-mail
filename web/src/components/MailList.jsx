@@ -11,6 +11,7 @@ import {
 } from "@phosphor-icons/react";
 import { useEffect, useId, useLayoutEffect, useRef } from "react";
 import { IconButton } from "./IconButton.jsx";
+import { MailBatchToolbar } from "./MailBatchToolbar.jsx";
 import { ProfileAvatar } from "./ProfileAvatar.jsx";
 import { TooltipTarget } from "./Tooltip.jsx";
 import {
@@ -236,6 +237,7 @@ export function MailList({
   query = "",
   onQueryChange = null,
   searchScope = null,
+  batch = null,
   filter = "all",
   onFilterChange = null,
   onOpenFilters = null,
@@ -539,6 +541,7 @@ export function MailList({
         </div>
         <SyncFeedbackRow feedback={visibleSyncFeedback} />
         {query.trim() ? searchScope : null}
+        <MailBatchToolbar batch={batch} />
       </div>
 
       <div
@@ -611,17 +614,23 @@ export function MailList({
                     className="mail-row"
                     data-selected={selected}
                     data-unread={unread}
+                    data-batch-select={batch?.enabled || undefined}
                     data-navigation-key={navigationKey || undefined}
                     tabIndex={-1}
                     onClick={(event) => {
                       if (
                         canOpen &&
-                        !event.target.closest?.("button")
+                        !event.target.closest?.("button, input, label")
                       ) {
                         onSelect(message);
                       }
                     }}
                   >
+                    {batch?.enabled ? <input type="checkbox" className="mail-row__check"
+                      aria-label={`选择邮件：${subject}`}
+                      checked={batch.selected.some((item) => item.id === message.id)}
+                      disabled={batch.busy || (!batch.selected.some((item) => item.id === message.id) && batch.count >= 100)}
+                      onChange={() => batch.toggle(message.id)} /> : null}
                     {canOpen ? (
                       <button
                         type="button"

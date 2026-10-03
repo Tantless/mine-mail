@@ -3426,6 +3426,15 @@ impl MailBackend {
         )
     }
 
+    /// Cancels the exact account-scoped move only while it is still unclaimed.
+    pub fn cancel_pending_message_action(&self, operation_id: &str, revision: u64) -> Result<bool> {
+        self.repository.cancel_pending_message_action(
+            &self.config.account_id,
+            operation_id,
+            revision,
+        )
+    }
+
     /// Persists the Archive overlay and returns without waiting for IMAP.
     pub fn archive_message(&self, public_id: &str) -> Result<MessageMutationReceipt> {
         let message = self

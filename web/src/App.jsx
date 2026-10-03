@@ -28,6 +28,7 @@ import { WindowTitlebar } from "./components/WindowTitlebar.jsx";
 import { Sidebar } from "./components/Sidebar.jsx";
 import { MailList } from "./components/MailList.jsx";
 import { SearchScope } from "./components/SearchScope.jsx";
+import { useMailBatch } from "./hooks/useMailBatch.js";
 import { MessageView } from "./components/MessageView.jsx";
 import { ComposePanel } from "./components/ComposePanel.jsx";
 import { ConsequentialConfirmDialog } from "./components/ConsequentialConfirmDialog.jsx";
@@ -5455,6 +5456,34 @@ export function App({ appUpdateClient } = {}) {
     ],
   );
 
+  const mailBatch = useMailBatch({
+    accountId: activeAccountId,
+    scope: JSON.stringify([activeAccountId, activeFolder, query, filter]),
+    messages: visibleMessages,
+    beforeAction: async (accountId, action) => {
+      if (["archive", "trash"].includes(action)) await ensureMailboxRoleAvailable(action, accountId);
+    },
+    onUpdated: (accountId, action, results, selected, sameView) => {
+      const ids = new Set(results.map((item) => item.messageId));
+      if (["read", "unread"].includes(action)) {
+        selected.filter((message) => ids.has(message.id)).forEach((message) =>
+          mergeRemoteMessage(message, (value) => withSystemFlag(value, "\\Seen", action === "read"), accountId));
+      } else if (action !== "undo") {
+        if (activeAccountIdRef.current === accountId && ids.has(selectedMessageIdRef.current)) clearSelection();
+        for (const role of new Set(results.map((item) => item.receipt?.source_role).filter(Boolean))) {
+          commitRoleItems(role, (items) => items.filter((item) => !ids.has(item.id)), accountId);
+        }
+        setRemoteSearch((current) => current?.accountId === accountId ? { ...current, items: current.items.filter((item) => !ids.has(item.id)) } : current);
+      }
+      for (const role of new Set(results.flatMap((item) => [item.receipt?.source_role, item.receipt?.destination_role]).filter(Boolean))) {
+        refreshMutationRoles(accountId, role);
+      }
+      if (sameView && activeAccountIdRef.current === accountId && query.trim()) {
+        void loadRemoteSearch({ accountId, folder: activeFolder, searchQuery: query });
+      }
+    },
+  });
+
   const executeArchiveMessage = useCallback(async (message, accountId) => {
     const messageId = localMessageId(message);
     if (
@@ -8522,6 +8551,7 @@ export function App({ appUpdateClient } = {}) {
                       void handleToggleStar(message)
                     }
                     query={query}
+                    batch={paginatedMailboxRoles.includes(activeFolder) || activeFolder === "starred" ? mailBatch : null}
                     onQueryChange={setQuery}
                     searchScope={<SearchScope key={`${activeAccountId}:${activeFolder}`}
                       accountId={activeAccountId}
