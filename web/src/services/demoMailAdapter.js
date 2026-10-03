@@ -2112,6 +2112,16 @@ function createDemoActions(
       return structuredClone(state.settings);
     },
 
+    listMcpClients() {
+      return [];
+    },
+
+    pairMcpClient() {
+      throw new Error("演示模式不能创建真实连接令牌，请在桌面应用中配对 MCP 客户端。");
+    },
+
+    revokeMcpClient() {},
+
     updateDesktopSettings(settings) {
       state.settings = normalizeSettings(settings);
       return structuredClone(state.settings);

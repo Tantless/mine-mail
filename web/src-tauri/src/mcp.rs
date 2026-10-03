@@ -34,6 +34,7 @@ const MAX_INDEX_BATCH: usize = 100;
 const MAX_BODY_OUTPUT_CHARS: usize = 512 * 1024;
 
 pub(crate) struct McpRuntime {
+    pub(crate) access: Arc<crate::mcp_access::AccessRegistry>,
     server: Mutex<Option<McpServerHandle>>,
     limiter: Arc<Semaphore>,
     rate: Arc<Mutex<ToolRateWindow>>,
@@ -62,6 +63,7 @@ struct ToolRateWindow {
 impl Default for McpRuntime {
     fn default() -> Self {
         Self {
+            access: Arc::new(crate::mcp_access::AccessRegistry::default()),
             server: Mutex::new(None),
             limiter: Arc::new(Semaphore::new(MCP_MAX_CONCURRENT_TOOLS)),
             rate: Arc::new(Mutex::new(ToolRateWindow {
@@ -117,7 +119,13 @@ impl McpRuntime {
                         .with_max_request_body_bytes(MCP_MAX_REQUEST_BYTES)
                         .with_cancellation_token(service_token),
                 );
-            let router = Router::new().nest_service("/mcp", service);
+            self.access.clear_sessions();
+            let router = Router::new().nest_service("/mcp", service).layer(
+                axum::middleware::from_fn_with_state(
+                    self.access.clone(),
+                    crate::mcp_access::authenticate_request,
+                ),
+            );
             let shutdown = token.clone();
             let task = tauri::async_runtime::spawn(async move {
                 let result = axum::serve(listener, router)
@@ -138,6 +146,7 @@ impl McpRuntime {
             });
         } else if let Some(previous) = server.take() {
             stop_server(previous).await;
+            self.access.clear_sessions();
         }
         Ok(())
     }
@@ -161,21 +170,12 @@ impl MineMailMcp {
         }
     }
 
-    fn require_information(&self) -> Result<(), String> {
+    fn require_enabled(&self) -> Result<(), String> {
         let access = self.app.state::<DesktopRuntime>().mcp_access()?;
-        if access.enabled && access.information {
+        if access.enabled {
             Ok(())
         } else {
-            Err("Mine Mail 未开启 MCP 的“获取信息”权限。".to_owned())
-        }
-    }
-
-    fn require_send(&self) -> Result<(), String> {
-        let access = self.app.state::<DesktopRuntime>().mcp_access()?;
-        if access.enabled && access.send {
-            Ok(())
-        } else {
-            Err("Mine Mail 未开启 MCP 的“发送邮件”权限。".to_owned())
+            Err("Mine Mail 未开启 MCP。".to_owned())
         }
     }
 
@@ -380,15 +380,20 @@ struct SendDraftRequest {
 #[tool_router]
 impl MineMailMcp {
     #[tool(description = "List connected Mine Mail accounts and their stable account IDs")]
-    async fn list_accounts(&self) -> Result<Json<Value>, String> {
-        self.require_information()?;
-        let _permit = self.enter().await?;
+    async fn list_accounts(
+        &self,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<Json<Value>, String> {
+        self.require_enabled()?;
+        let client_id = crate::mcp_access::client_from_context(&context)?;
+        let grant = self.app.state::<McpRuntime>().access.grant(&client_id)?;
         let accounts = self.app.state::<AccountRuntime>();
         let backends = self.app.state::<BackendState>();
         let active = backends.active_account_id();
         let values = accounts
             .account_ids()
             .into_iter()
+            .filter(|account_id| account_id == &grant.account_id)
             .map(|account_id| {
                 let (email, remark) = accounts
                     .account_email_and_remark(&account_id)
@@ -405,13 +410,12 @@ impl MineMailMcp {
         Ok(Json(json!({ "accounts": values })))
     }
 
-    #[tool(description = "Synchronize recent Inbox, Sent, and Drafts data for one account")]
+    #[tool(description = "Synchronize recent Inbox and Sent data for the authorized account")]
     async fn sync_mail(
         &self,
         Parameters(request): Parameters<SyncMailRequest>,
     ) -> Result<Json<Value>, String> {
-        self.require_information()?;
-        let _permit = self.enter().await?;
+        self.require_enabled()?;
         let limit = bounded_limit(request.limit, 100, "limit")?;
         let backend = self.network_backend(&request.account_id).await?;
         let inbox = backend
@@ -422,13 +426,7 @@ impl MineMailMcp {
             .sync_sent(limit)
             .await
             .map_err(crate::safe_mail_error)?;
-        let drafts = backend
-            .sync_drafts(None)
-            .await
-            .map_err(crate::safe_mail_error)?;
-        Ok(Json(
-            json!({ "inbox": inbox, "sent": sent, "drafts": drafts }),
-        ))
+        Ok(Json(json!({ "inbox": inbox, "sent": sent })))
     }
 
     #[tool(description = "Search message metadata and cached full body text across accounts")]
@@ -436,8 +434,7 @@ impl MineMailMcp {
         &self,
         Parameters(request): Parameters<SearchMessagesRequest>,
     ) -> Result<Json<Value>, String> {
-        self.require_information()?;
-        let _permit = self.enter().await?;
+        self.require_enabled()?;
         let query = request.query.trim();
         if query.is_empty() {
             return Err("query 不能为空。".to_owned());
@@ -483,8 +480,7 @@ impl MineMailMcp {
         &self,
         Parameters(request): Parameters<IndexBodiesRequest>,
     ) -> Result<Json<Value>, String> {
-        self.require_information()?;
-        let _permit = self.enter().await?;
+        self.require_enabled()?;
         let role = parse_role(&request.role)?;
         let limit = bounded_limit(request.limit, MAX_INDEX_BATCH, "limit")?;
         let cursor = request
@@ -530,8 +526,7 @@ impl MineMailMcp {
         &self,
         Parameters(request): Parameters<MessageRequest>,
     ) -> Result<Json<Value>, String> {
-        self.require_information()?;
-        let _permit = self.enter().await?;
+        self.require_enabled()?;
         let local = self.local_backend(&request.account_id)?;
         let cached = local
             .cached_message_by_id(&request.message_id)
@@ -565,8 +560,7 @@ impl MineMailMcp {
         &self,
         Parameters(request): Parameters<DownloadAttachmentRequest>,
     ) -> Result<Json<Value>, String> {
-        self.require_information()?;
-        let _permit = self.enter().await?;
+        self.require_enabled()?;
         let destination = PathBuf::from(&request.destination_path);
         if !destination.is_absolute() {
             return Err("destination_path 必须是绝对路径。".to_owned());
@@ -607,8 +601,7 @@ impl MineMailMcp {
         &self,
         Parameters(request): Parameters<SetMessageStateRequest>,
     ) -> Result<Json<Value>, String> {
-        self.require_information()?;
-        let _permit = self.enter().await?;
+        self.require_enabled()?;
         let result = self
             .local_backend(&request.account_id)?
             .set_message_seen(&request.message_id, request.desired)
@@ -624,8 +617,7 @@ impl MineMailMcp {
         &self,
         Parameters(request): Parameters<SetMessageStateRequest>,
     ) -> Result<Json<Value>, String> {
-        self.require_information()?;
-        let _permit = self.enter().await?;
+        self.require_enabled()?;
         let result = self
             .local_backend(&request.account_id)?
             .set_message_starred_by_id(&request.message_id, request.desired)
@@ -641,8 +633,7 @@ impl MineMailMcp {
         &self,
         Parameters(request): Parameters<MessageRequest>,
     ) -> Result<Json<Value>, String> {
-        self.require_information()?;
-        let _permit = self.enter().await?;
+        self.require_enabled()?;
         let result = self
             .local_backend(&request.account_id)?
             .archive_message(&request.message_id)
@@ -658,8 +649,7 @@ impl MineMailMcp {
         &self,
         Parameters(request): Parameters<MessageRequest>,
     ) -> Result<Json<Value>, String> {
-        self.require_information()?;
-        let _permit = self.enter().await?;
+        self.require_enabled()?;
         let result = self
             .local_backend(&request.account_id)?
             .move_message_to_inbox(&request.message_id)
@@ -675,8 +665,7 @@ impl MineMailMcp {
         &self,
         Parameters(request): Parameters<MessageRequest>,
     ) -> Result<Json<Value>, String> {
-        self.require_information()?;
-        let _permit = self.enter().await?;
+        self.require_enabled()?;
         let result = self
             .local_backend(&request.account_id)?
             .move_message_to_trash(&request.message_id)
@@ -692,8 +681,7 @@ impl MineMailMcp {
         &self,
         Parameters(request): Parameters<AccountOnlyRequest>,
     ) -> Result<Json<Value>, String> {
-        self.require_send()?;
-        let _permit = self.enter().await?;
+        self.require_enabled()?;
         let backend = self.local_backend(&request.account_id)?;
         let values = backend
             .list_drafts()
@@ -714,8 +702,7 @@ impl MineMailMcp {
         &self,
         Parameters(request): Parameters<DraftRequest>,
     ) -> Result<Json<Value>, String> {
-        self.require_send()?;
-        let _permit = self.enter().await?;
+        self.require_enabled()?;
         let draft = self
             .local_backend(&request.account_id)?
             .draft_dto(&request.draft_id)
@@ -728,8 +715,7 @@ impl MineMailMcp {
         &self,
         Parameters(request): Parameters<CreateDraftRequest>,
     ) -> Result<Json<Value>, String> {
-        self.require_send()?;
-        let _permit = self.enter().await?;
+        self.require_enabled()?;
         let backend = self.local_backend(&request.account_id)?;
         let draft = backend
             .save_draft(compose_request(
@@ -753,8 +739,7 @@ impl MineMailMcp {
         &self,
         Parameters(request): Parameters<UpdateDraftRequest>,
     ) -> Result<Json<Value>, String> {
-        self.require_send()?;
-        let _permit = self.enter().await?;
+        self.require_enabled()?;
         let backend = self.local_backend(&request.account_id)?;
         let current = backend
             .draft_dto(&request.draft_id)
@@ -802,8 +787,7 @@ impl MineMailMcp {
         &self,
         Parameters(request): Parameters<DeleteDraftRequest>,
     ) -> Result<Json<Value>, String> {
-        self.require_send()?;
-        let _permit = self.enter().await?;
+        self.require_enabled()?;
         let kind = self
             .local_backend(&request.account_id)?
             .delete_draft_optimistic(&request.draft_id, request.expected_local_version)
@@ -817,8 +801,7 @@ impl MineMailMcp {
         &self,
         Parameters(request): Parameters<AddDraftAttachmentRequest>,
     ) -> Result<Json<Value>, String> {
-        self.require_send()?;
-        let _permit = self.enter().await?;
+        self.require_enabled()?;
         if request.file_paths.is_empty() {
             return Err("file_paths 不能为空。".to_owned());
         }
@@ -847,8 +830,7 @@ impl MineMailMcp {
         &self,
         Parameters(request): Parameters<RemoveDraftAttachmentRequest>,
     ) -> Result<Json<Value>, String> {
-        self.require_send()?;
-        let _permit = self.enter().await?;
+        self.require_enabled()?;
         let outcome = self
             .local_backend(&request.account_id)?
             .remove_draft_attachment(
@@ -870,8 +852,7 @@ impl MineMailMcp {
         &self,
         Parameters(request): Parameters<MessageRequest>,
     ) -> Result<Json<Value>, String> {
-        self.require_send()?;
-        let _permit = self.enter().await?;
+        self.require_enabled()?;
         let local = self.local_backend(&request.account_id)?;
         let cached = local
             .cached_message_by_id(&request.message_id)
@@ -898,8 +879,7 @@ impl MineMailMcp {
         &self,
         Parameters(request): Parameters<ForwardDraftRequest>,
     ) -> Result<Json<Value>, String> {
-        self.require_send()?;
-        let _permit = self.enter().await?;
+        self.require_enabled()?;
         let outcome = self
             .network_backend(&request.account_id)
             .await?
@@ -927,8 +907,7 @@ impl MineMailMcp {
         &self,
         Parameters(request): Parameters<SendDraftRequest>,
     ) -> Result<Json<Value>, String> {
-        self.require_send()?;
-        let _permit = self.enter().await?;
+        self.require_enabled()?;
         let desktop_runtime = self.app.state::<DesktopRuntime>();
         let _smtp = desktop_runtime.begin_smtp_operation()?;
         let item = self
@@ -958,6 +937,29 @@ struct AccountOnlyRequest {
 
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for MineMailMcp {
+    async fn call_tool(
+        &self,
+        mut request: rmcp::model::CallToolRequestParams,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
+        let invalid = |message| rmcp::ErrorData::invalid_request(message, None);
+        let _permit = self.enter().await.map_err(invalid)?;
+        self.require_enabled().map_err(invalid)?;
+        let client_id = crate::mcp_access::client_from_context(&context).map_err(invalid)?;
+        let grant = self
+            .app
+            .state::<McpRuntime>()
+            .access
+            .grant(&client_id)
+            .map_err(invalid)?;
+        let mut arguments = request.arguments.take().unwrap_or_default();
+        crate::mcp_access::authorize_tool(&grant, &request.name, &mut arguments)
+            .map_err(invalid)?;
+        request.arguments = Some(arguments);
+        let call = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
+        self.tool_router.call(call).await
+    }
+
     fn get_info(&self) -> ServerInfo {
         ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(rmcp::model::Implementation::new(

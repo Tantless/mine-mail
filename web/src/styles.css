@@ -2418,6 +2418,24 @@ html[data-surface="new-mail-notification"] #root {
   overflow: visible;
 }
 
+.mcp-clients,
+.mcp-client-form {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+}
+
+.mcp-clients .settings-help-copy {
+  margin: 0;
+  color: var(--color-text-muted);
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.mcp-clients .settings-preference-row {
+  flex-wrap: wrap;
+}
+
 .mail-pagination-sentinel[data-state="loading"] {
   height: 64px;
   opacity: 1;

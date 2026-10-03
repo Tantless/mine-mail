@@ -33,6 +33,7 @@ import {
 import { AccountRemovalDialog } from "./AccountRemovalDialog.jsx";
 import { AccountSetupForm } from "./AccountSetup.jsx";
 import { AgentSettings } from "./AgentSettings.jsx";
+import { McpClients } from "./McpClients.jsx";
 import { AppearanceSettings } from "./AppearanceSettings.jsx";
 import { AuthorizationGuide } from "./AuthorizationGuide.jsx";
 import { BrandLogo } from "./BrandLogo.jsx";
@@ -1602,50 +1603,11 @@ export function SettingsPanel({
                     />
                   </div>
 
-                  <div
-                    id="settings-mcp-permissions"
-                    className="settings-mcp-permissions"
-                    aria-hidden={!value.mcpEnabled}
-                    data-expanded={Boolean(value.mcpEnabled)}
-                  >
-                    <div className="settings-mcp-permissions__inner">
-                      <label className="settings-preference-row settings-preference-row--toggle settings-preference-row--child">
-                        <span>
-                          <strong>获取信息</strong>
-                          <small>允许读取、检索、同步、下载附件和整理邮件。</small>
-                        </span>
-                        <input
-                          type="checkbox"
-                          checked={Boolean(value.mcpInformationEnabled)}
-                          disabled={!value.mcpEnabled}
-                          onChange={(event) =>
-                            updateSettings((current) => ({
-                              ...current,
-                              mcpInformationEnabled: event.target.checked,
-                            }))
-                          }
-                        />
-                      </label>
-
-                      <label className="settings-preference-row settings-preference-row--toggle settings-preference-row--child">
-                        <span>
-                          <strong>发送邮件</strong>
-                          <small>允许管理草稿、添加附件、回复、转发和真正发送邮件。</small>
-                        </span>
-                        <input
-                          type="checkbox"
-                          checked={Boolean(value.mcpSendEnabled)}
-                          disabled={!value.mcpEnabled}
-                          onChange={(event) =>
-                            updateSettings((current) => ({
-                              ...current,
-                              mcpSendEnabled: event.target.checked,
-                            }))
-                          }
-                        />
-                      </label>
+                  {value.mcpEnabled ? (
+                    <div id="settings-mcp-permissions">
+                      <McpClients accounts={accounts} enabled={value.mcpEnabled} />
                     </div>
-                  </div>
+                  ) : null}
                 </div>
               </section>
             </AgentSettings>
@@ -1908,7 +1870,7 @@ export function SettingsPanel({
             </header>
             <h2 id="mcp-enable-title">开启 MCP？</h2>
             <p id="mcp-enable-description">
-              开启后，本机 Agent 可按所选权限读取或发送邮件。
+              开启后，仅已配对且持有连接令牌的客户端可访问所选账户。整理邮件、管理草稿和发送邮件需要分别授权。
             </p>
             <footer>
               <button

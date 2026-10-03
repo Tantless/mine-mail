@@ -7,6 +7,7 @@ mod diagnostics;
 mod mail_html;
 mod mailbox_api;
 mod mcp;
+mod mcp_access;
 mod storage;
 
 // tauri-build attaches its Common Controls v6 manifest only to application
@@ -3392,6 +3393,9 @@ pub fn run() {
             prepare_forward,
             prepare_reply,
             open_external_url,
+            mcp_access::list_mcp_clients,
+            mcp_access::pair_mcp_client,
+            mcp_access::revoke_mcp_client,
             save_draft,
             list_drafts,
             create_compose_draft,

@@ -350,7 +350,7 @@ describe("SettingsPanel account flow", () => {
     );
   });
 
-  it("requires one confirmation before enabling MCP and retains the default child permissions", async () => {
+  it("requires confirmation before enabling MCP and defaults new clients to read only", async () => {
     const user = userEvent.setup();
     const onSave = vi.fn();
     render(<SettingsPanel {...panelProps({ onSave })} />);
@@ -363,7 +363,7 @@ describe("SettingsPanel account flow", () => {
     await user.click(screen.getByRole("checkbox", { name: /开启 MCP/ }));
 
     const dialog = screen.getByRole("dialog", { name: "开启 MCP？" });
-    expect(within(dialog).getByText(/本机 Agent 可按所选权限/)).toBeTruthy();
+    expect(within(dialog).getByText(/仅已配对且持有连接令牌/)).toBeTruthy();
     expect(onSave).not.toHaveBeenCalled();
 
     await user.click(within(dialog).getByRole("button", { name: "确认开启" }));
@@ -374,9 +374,9 @@ describe("SettingsPanel account flow", () => {
         mcpSendEnabled: false,
       }),
     );
-    expect(screen.getByRole("checkbox", { name: /获取信息/ }).checked).toBe(
-      true,
-    );
+    expect(screen.getByText(/每个客户端仅能访问所选账户，默认只读/)).toBeTruthy();
+    expect(screen.getByRole("checkbox", { name: /整理邮件/ }).checked).toBe(false);
+    expect(screen.getByRole("checkbox", { name: /^管理草稿/ }).checked).toBe(false);
     expect(screen.getByRole("checkbox", { name: /发送邮件/ }).checked).toBe(
       false,
     );

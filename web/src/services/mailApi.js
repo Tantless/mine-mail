@@ -1478,6 +1478,18 @@ export const mailApi = {
     return callDemo("getDesktopSettings");
   },
 
+  async listMcpClients() {
+    return isTauri ? desktopInvoke("list_mcp_clients") : callDemo("listMcpClients");
+  },
+
+  async pairMcpClient(request) {
+    return isTauri ? desktopInvoke("pair_mcp_client", { request }) : callDemo("pairMcpClient", request);
+  },
+
+  async revokeMcpClient(clientId) {
+    return isTauri ? desktopInvoke("revoke_mcp_client", { clientId }) : callDemo("revokeMcpClient", clientId);
+  },
+
   async updateDesktopSettings(settings) {
     const normalized = normalizeSettings(settings);
     if (isTauri) {

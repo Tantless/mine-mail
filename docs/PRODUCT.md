@@ -957,25 +957,38 @@ existing visual system normally changes this document rather than `DESIGN.md`.
   confirmation; an already enabled persisted setting restarts the service with
   the app without prompting again. Mine Mail must remain open or in the tray.
 - The server uses Streamable HTTP at `127.0.0.1:46321/mcp`, never listens on a
-  LAN/public interface, and has no connection token. Loopback Host/Origin checks,
+  LAN/public interface, and requires a separate Bearer token for each paired
+  client, including discovery. Browser Origin requests are rejected. Loopback Host checks,
   bounded requests, and bounded concurrency reduce exposure to local web pages
   and accidental overload.
-- **获取信息** and **发送邮件** are persisted child permissions. They expand
-  beneath the parent while it is on and collapse while it is off, preserving
-  their saved values; initial defaults are information on and sending off. Every
-  tool checks its permission when called.
-- Information permission covers safe account listing, bounded synchronization,
+- Each named client grants access to exactly one stable account ID and defaults
+  to reading only. **整理邮件**, **管理草稿**, and **发送邮件** are separate
+  permissions; sending requires draft permission. Organization explicitly covers
+  read/star state, Archive, Inbox, and Trash moves. Draft access alone never sends.
+- Rust exports connection tokens directly through a native save dialog. Tokens
+  and selected directory paths never enter React or diagnostics. Grant records
+  and token hashes live in the OS credential store; failed persistence preserves
+  previous authorization. Existing files are not overwritten. Failed export may
+  leave an unused grant visible for revocation.
+- Every request authenticates and every tool rechecks its current grant and
+  account when dispatched. **撤销** invalidates the token and sessions;
+  already-started operations may finish. The parent switch preserves grants.
+  Changes to account or permissions require revoking and pairing again.
+- Existing tokenless connections must pair again. Legacy global information/send
+  preferences no longer authorize operations. Keep the exported descriptor private.
+- Read permission covers safe account listing, bounded Inbox/Sent synchronization,
   metadata and cached-body search, batched body hydration, selected message
-  reading, received-attachment download, read/star state, Archive, Inbox, and
-  Trash moves. It never exposes credentials, raw RFC822, or permanent deletion.
-- Sending permission covers listing, creating, versioned editing/deleting of
-  drafts, managed attachment add/remove, reply/forward draft creation, and exact
-  draft-version sending. It never exposes automatic retry for an unknown SMTP
+  reading. It never uploads drafts or exposes credentials, raw RFC822, or permanent deletion.
+- Draft permission covers listing, creating, versioned editing/deleting of
+  drafts, managed attachment removal and reply/forward draft creation. Separate
+  sending permission covers exact draft-version sending. Neither allows automatic retry for an unknown SMTP
   delivery outcome.
 - Tools address one stable account ID explicitly and do not inherit the active UI
-  account. Cross-account search expands to explicit account IDs internally.
+  account. Search is restricted to the client's granted account even when filters are omitted.
 - Received attachment destinations and outgoing attachment sources are absolute
-  local paths supplied by the agent. Rust owns transfer/import and never forwards
+  local paths inside separately authorized directories chosen in native pickers.
+  Import also requires draft permission. Rust canonicalizes paths and rejects
+  traversal and links escaping the selected directory. Rust owns transfer/import and never forwards
   those paths into React or diagnostics; subsequent file access depends on the
   agent client's own permissions.
 - Supported clients are Codex, ChatGPT Desktop, Claude Code, OpenClaw, and Hermes.
