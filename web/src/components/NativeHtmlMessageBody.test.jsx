@@ -58,6 +58,29 @@ describe("native HTML message body", () => {
     expect(inline.getAttribute("src")).toBe("data:image/png;base64,AQID");
   });
 
+  it.each([
+    "https:example.invalid/pixel.png",
+    "https:/example.invalid/pixel.png",
+    "https:\\example.invalid/pixel.png",
+    "//example.invalid/pixel.png",
+    "/pixel.png",
+    "h&#116;tps:example.invalid/pixel.png",
+  ])("blocks browser-resolvable image spelling %s before insertion", (src) => {
+    const template = document.createElement("template");
+    template.innerHTML = prepareNativeHtml(`<img src="${src}">`, false);
+    expect(template.content.querySelector("img").hasAttribute("src")).toBe(false);
+  });
+
+  it("drops alternate image sources while preserving safe inline raster data", () => {
+    const template = document.createElement("template");
+    template.innerHTML = prepareNativeHtml(
+      '<img src="data:image/png;base64,AQID" srcset="https://example.invalid/pixel.png 2x">' +
+      '<img src="data:image/svg+xml;base64,AQID">', false,
+    );
+    expect(template.content.querySelector("[srcset]")).toBeNull();
+    expect(template.content.querySelectorAll("img[src]")).toHaveLength(1);
+  });
+
   it("strips navigation, form, and script-capable elements as defense in depth", () => {
     const html = prepareNativeHtml(
       '<p onclick="window.__TAURI_INTERNALS__">hi</p>' +

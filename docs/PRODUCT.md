@@ -237,6 +237,9 @@ existing visual system normally changes this document rather than `DESIGN.md`.
 - Remote-image policy is **自动加载 / 每次询问 / 始终阻止** and defaults to
   automatic.
   Nearby help explains the open-time, IP/device, and tracking-pixel privacy risk.
+- **每次询问** and **始终阻止** also block equivalent browser-resolvable URL
+  spellings; the native reader permits only safe inline raster images before
+  remote content is authorized.
 - Links use safe schemes and open through the desktop-owned path; sender content
   cannot navigate or script the application.
 - Incoming mail opened from Inbox, Starred, Archive, Trash, or contact history

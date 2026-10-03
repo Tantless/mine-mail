@@ -1339,13 +1339,8 @@ fn is_void_tag(tag: &str) -> bool {
 }
 
 fn is_remote_url(value: &str) -> bool {
-    let value = value.trim_start();
-    value
-        .get(..7)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
-        || value
-            .get(..8)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+    url::Url::parse(value.trim())
+        .is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
 }
 
 fn is_data_url(value: &str) -> bool {
@@ -2333,6 +2328,23 @@ mod tests {
         assert!(result.has_remote_images);
         assert_eq!(result.structure, MailHtmlStructure::Isolated);
         assert!(result.native_fragment.is_none());
+    }
+
+    #[test]
+    fn detects_browser_resolvable_remote_image_spellings() {
+        for source in [
+            "https:example.invalid/pixel.png",
+            "https:/example.invalid/pixel.png",
+            r"https:\example.invalid/pixel.png",
+            "h&#116;tps:example.invalid/pixel.png",
+            "https&#9;:example.invalid/pixel.png",
+        ] {
+            let result = sanitize_mail_html(&format!(
+                r#"<p>Message body.</p><img alt="photo" src="{source}">"#,
+            ));
+            assert_eq!(result.structure, MailHtmlStructure::Native);
+            assert!(result.has_remote_images, "remote image was missed: {source}");
+        }
     }
 
     #[test]

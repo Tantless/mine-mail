@@ -1,7 +1,9 @@
 import { useMemo, useState } from "react";
 
-function isRemoteImageSource(value) {
-  return /^\s*https?:\/\//i.test(value || "");
+function isInlineImageSource(value) {
+  // Browsers also resolve abbreviated and backslash URL spellings. Only
+  // sanitizer-approved raster data is local; everything else fails closed.
+  return /^data:image\/(?:png|jpeg|gif|webp);base64,[a-z0-9+/=\s]+$/i.test(value || "");
 }
 
 export function prepareNativeHtml(html, allowRemoteImages) {
@@ -10,11 +12,15 @@ export function prepareNativeHtml(html, allowRemoteImages) {
 
   if (!allowRemoteImages) {
     template.content.querySelectorAll("img[src]").forEach((image) => {
-      if (!isRemoteImageSource(image.getAttribute("src"))) return;
+      if (isInlineImageSource(image.getAttribute("src"))) return;
       image.removeAttribute("src");
       image.setAttribute("data-mine-mail-image-blocked", "true");
     });
   }
+
+  template.content.querySelectorAll("[srcset]").forEach((element) => {
+    element.removeAttribute("srcset");
+  });
 
   // Defense in depth: the Rust sanitizer already strips these, but if it ever
   // regresses, the main document must not receive navigation, form, or

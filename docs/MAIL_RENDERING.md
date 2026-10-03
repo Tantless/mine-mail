@@ -118,6 +118,10 @@ frontend code. An intentional threshold change must:
 - Sanitization records whether a body contains remote images or remote CSS-image
   requests.
 - Apply the user's automatic/ask/blocked policy before a remote request is made.
+- Detect remote image URLs with the URL parser, including abbreviated schemes,
+  backslashes and HTML-decoded controls. In the native reader, blocked or
+  unapproved images retain only approved raster data URLs; alternate image
+  sources cannot bypass this policy.
 - A blocked or not-yet-approved image cannot make the surrounding body unreadable.
 - Inline data images remain subject to the sanitizer's accepted formats and size
   boundaries.
