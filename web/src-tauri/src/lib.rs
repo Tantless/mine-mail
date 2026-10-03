@@ -1647,7 +1647,9 @@ fn validate_external_url(value: &str) -> CommandResult<Url> {
 /// or a unique-local IPv6 address. Public hostnames are never rejected here.
 fn is_loopback_or_private_host(host: &str) -> bool {
     let host = host.trim_start_matches('[').trim_end_matches(']');
-    let lower_host = host.to_ascii_lowercase();
+    // A DNS root dot does not change localhost or mDNS identity. Normalize it
+    // before comparing names, as the URL parser preserves this spelling.
+    let lower_host = host.trim_end_matches('.').to_ascii_lowercase();
     if lower_host == "localhost"
         || lower_host.ends_with(".localhost")
         || lower_host.ends_with(".local")
@@ -4303,6 +4305,23 @@ mod tests {
         assert!(validate_external_url("http://[::1]/").is_err());
         assert!(validate_external_url("http://[::ffff:127.0.0.1]/").is_err());
         assert!(validate_external_url("http://[::ffff:192.168.1.1]/").is_err());
+    }
+
+    #[test]
+    fn external_links_reject_local_names_with_dns_root_dots() {
+        for host in [
+            "localhost.",
+            "LOCALHOST.",
+            "mail.localhost.",
+            "router.local.",
+            "localhost..",
+            "127.0.0.1.",
+            "0x7f000001",
+        ] {
+            assert!(validate_external_url(&format!("http://{host}:8080/")).is_err());
+        }
+        assert!(validate_external_url("https://example.com./mail").is_ok());
+        assert!(validate_external_url("https://localhost.example.com/").is_ok());
     }
 
     #[test]

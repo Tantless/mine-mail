@@ -127,6 +127,10 @@ frontend code. An intentional threshold change must:
   boundaries.
 - Links must use safe schemes and open through the desktop-owned path; mail HTML
   cannot execute script or navigate the application surface directly.
+- External-link checks reject literal local/private IP addresses and local host
+  names after normalizing case and trailing DNS root dots. This name-level
+  safeguard is not a guarantee against public DNS answers or browser redirects
+  that later resolve to a private service.
 
 ## AI reader translation
 

@@ -242,6 +242,7 @@ existing visual system normally changes this document rather than `DESIGN.md`.
   remote content is authorized.
 - Links use safe schemes and open through the desktop-owned path; sender content
   cannot navigate or script the application.
+  Local hostnames remain blocked when written with a trailing DNS root dot.
 - Incoming mail opened from Inbox, Starred, Archive, Trash, or contact history
   may be translated through the configured AI Provider. Translation is an
   explicit per-message action and does not alter the cached message, server
