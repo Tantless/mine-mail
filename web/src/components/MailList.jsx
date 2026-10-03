@@ -252,6 +252,7 @@ export function MailList({
   referenceJump = null,
   mailboxCapability = null,
   loadMoreState = "idle",
+  loadMoreError = null,
   onLoadMore = null,
   scrollStateKey = null,
   getScrollTop = null,
@@ -679,6 +680,26 @@ export function MailList({
                 );
               })}
             </ul>
+            {["retry", "offline", "unavailable"].includes(paginationPhase) ? (
+              <div
+                className="mail-pagination-feedback mail-sync-feedback"
+                data-state={paginationPhase === "retry" ? "error" : undefined}
+                role={paginationPhase === "retry" ? "alert" : "status"}
+              >
+                <span>
+                  {paginationPhase === "retry"
+                    ? userFacingErrorMessage(loadMoreError, "更早的邮件加载失败，请重试")
+                    : paginationPhase === "offline"
+                      ? "当前离线，联网后刷新可继续加载更早的邮件"
+                      : "暂时无法加载更早的邮件，请刷新后重试"}
+                </span>
+                {paginationPhase === "retry" && typeof onLoadMore === "function" ? (
+                  <button type="button" className="secondary-button" onClick={onLoadMore}>
+                    重试加载
+                  </button>
+                ) : null}
+              </div>
+            ) : null}
             <div
               ref={loadMoreSentinelRef}
               className="mail-pagination-sentinel"

@@ -2406,6 +2406,18 @@ html[data-surface="new-mail-notification"] #root {
     opacity var(--motion-fast) ease-out;
 }
 
+.mail-pagination-feedback {
+  min-height: 64px;
+  height: auto;
+  padding: 12px;
+  flex-wrap: wrap;
+}
+
+.mail-pagination-feedback span {
+  white-space: normal;
+  overflow: visible;
+}
+
 .mail-pagination-sentinel[data-state="loading"] {
   height: 64px;
   opacity: 1;

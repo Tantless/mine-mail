@@ -218,6 +218,11 @@ existing visual system normally changes this document rather than `DESIGN.md`.
 - Each page distinguishes local history, possible remote history, offline
   unavailability, and an authoritative end internally; those distinctions must
   not produce misleading empty or completion claims in the list.
+- With cached rows present, a failed history page shows a compact inline reason
+  and **重试加载** at the list end. Retrying reuses the continuation cursor and
+  preserves rows, selection and scroll. Offline/unavailable history explains
+  the next recovery action; it never looks like an authoritative end. No
+  automatic retry loop or permanent completion card is introduced.
 - New arrivals merge by account, mailbox, and server identity without duplicating
   rows or invalidating a usable history cursor. A mailbox identity epoch change
   starts a fresh bounded listing only after safe reconciliation.

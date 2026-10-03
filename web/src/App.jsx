@@ -5158,8 +5158,8 @@ export function App({ appUpdateClient } = {}) {
         accountId,
       );
     } catch {
-      // The page state retains the silent automatic-pagination failure so a
-      // later explicit refresh can reconcile the folder without losing rows.
+      // Keep cached rows and the continuation cursor. The list exposes the
+      // failure and lets the user explicitly retry this page.
     }
   }, [
     activeFolder,
@@ -8550,6 +8550,7 @@ export function App({ appUpdateClient } = {}) {
                     referenceJump={referenceJump}
                     mailboxCapability={activeMailboxCapability}
                     loadMoreState={loadMoreState}
+                    loadMoreError={activePagination?.loadMoreError}
                     scrollStateKey={mailListScrollStateKey}
                     getScrollTop={getMailListScrollTop}
                     onScrollTopChange={saveMailListScrollTop}

@@ -722,30 +722,37 @@ describe("MailList pagination and semantics", () => {
     }
   });
 
-  it("keeps pagination state silent after a failed automatic attempt", () => {
+  it("preserves rows and scroll while offering an explicit failed-page retry", () => {
+    const onLoadMore = vi.fn();
     const { container, rerenderMailList } = renderMailList({
       messages: [firstMessage],
       loadMoreState: "idle",
+      onLoadMore,
     });
 
+    container.querySelector(".message-list").scrollTop = 120;
     rerenderMailList({ loadMoreState: "loading" });
     rerenderMailList({ loadMoreState: "retry" });
     expect(
       screen.queryByRole("status", { name: "正在加载更多邮件" }),
     ).toBeNull();
-    expect(screen.queryByText("加载失败")).toBeNull();
-    expect(container.querySelector(".mail-pagination-notice")).toBeNull();
+    expect(screen.getByRole("alert").textContent).toContain("更早的邮件加载失败");
+    expect(screen.getByRole("button", { name: "打开邮件：林然，项目进度" })).toBeTruthy();
+    expect(container.querySelector(".message-list").scrollTop).toBe(120);
+    fireEvent.click(screen.getByRole("button", { name: "重试加载" }));
+    expect(onLoadMore).toHaveBeenCalledTimes(1);
   });
 
-  it("does not render persistent offline, unavailable, or confirmed-end copy", () => {
+  it("distinguishes offline and unavailable history without a persistent end card", () => {
     const { rerenderMailList } = renderMailList({
       messages: [firstMessage],
       loadMoreState: "offline",
     });
-    expect(screen.queryByText(/连接网络|已显示全部|加载更早/)).toBeNull();
+    expect(screen.getByText("当前离线，联网后刷新可继续加载更早的邮件")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "重试加载" })).toBeNull();
 
     rerenderMailList({ loadMoreState: "unavailable" });
-    expect(screen.queryByText(/无法提供|已显示全部|加载更早/)).toBeNull();
+    expect(screen.getByText("暂时无法加载更早的邮件，请刷新后重试")).toBeTruthy();
 
     rerenderMailList({ loadMoreState: "complete" });
     expect(
