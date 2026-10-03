@@ -260,6 +260,10 @@ existing visual system normally changes this document rather than `DESIGN.md`.
 
 ## Folders, stars, and message actions
 
+- Each message row exposes sender and subject as its accessible name, with
+  read/unread state, star state, full localized time, attachment names and preview
+  in its accessible description. Visual summaries remain unchanged.
+
 - A mail star is the IMAP `\Flagged` system flag. Local star changes are immediate
   and persist offline until the server confirms the desired state.
 - **已收藏** merges starred Inbox, Sent, and Archive mail and has no

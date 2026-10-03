@@ -58,6 +58,20 @@ function renderMailList(overrides = {}) {
 describe("MailList folder contracts", () => {
   afterEach(cleanup);
 
+  it("exposes unread state, time, attachments and preview to the row reader", () => {
+    const { rerenderMailList } = renderMailList({
+      messages: [{ ...firstMessage, attachment_names: ["进度.pdf"] }],
+    });
+    expect(screen.getByRole("button", {
+      name: "打开邮件：林然，项目进度",
+      description: /未读。时间：.*附件：进度.pdf。这是已同步的摘要/,
+    })).toBeTruthy();
+    rerenderMailList({ messages: [{ ...firstMessage, flags: ["\\Seen", "\\Flagged"] }] });
+    expect(screen.getByRole("button", {
+      name: "打开邮件：林然，项目进度", description: /已读。已收藏。/,
+    })).toBeTruthy();
+  });
+
   it.each([
     ["inbox", "收件箱", "INBOX", "同步收件箱", ["全部", "未读", "收藏"]],
     ["starred", "已收藏", "STARRED", "同步已收藏邮件", []],

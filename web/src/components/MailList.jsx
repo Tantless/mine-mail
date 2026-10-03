@@ -9,7 +9,7 @@ import {
   Star,
   WarningCircle,
 } from "@phosphor-icons/react";
-import { useEffect, useLayoutEffect, useRef } from "react";
+import { useEffect, useId, useLayoutEffect, useRef } from "react";
 import { IconButton } from "./IconButton.jsx";
 import { ProfileAvatar } from "./ProfileAvatar.jsx";
 import { TooltipTarget } from "./Tooltip.jsx";
@@ -258,6 +258,7 @@ export function MailList({
   getScrollTop = null,
   onScrollTopChange = null,
 }) {
+  const descriptionPrefix = useId();
   const messageListRef = useRef(null);
   const loadMoreSentinelRef = useRef(null);
   const autoLoadRequestedRef = useRef(false);
@@ -624,10 +625,18 @@ export function MailList({
                         type="button"
                         className="mail-row__open"
                         aria-label={`打开邮件：${sender}，${subject}`}
+                        aria-describedby={`${descriptionPrefix}-${index}`}
                         aria-current={selected ? "true" : undefined}
                         onClick={() => onSelect(message)}
                       />
                     ) : null}
+                    <span className="sr-only" id={`${descriptionPrefix}-${index}`}>
+                      {config.supportsSeen ? (unread ? "未读。" : "已读。") : ""}
+                      {starred ? "已收藏。" : ""}
+                      {message.sent_at ? `时间：${new Date(message.sent_at).toLocaleString("zh-CN")}。` : ""}
+                      {message.attachment_names?.length ? `附件：${message.attachment_names.join("、")}。` : ""}
+                      {message.preview || "暂无摘要"}
+                    </span>
                     <span className="mail-row__visual" aria-hidden="true">
                       <ProfileAvatar
                         className="mail-row__avatar"
