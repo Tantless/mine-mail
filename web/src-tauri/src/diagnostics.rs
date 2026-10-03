@@ -1290,7 +1290,11 @@ mod tests {
 
     #[test]
     fn fallible_tauri_command_diagnostic_coverage_exceeds_ninety_five_percent() {
-        let sources = [include_str!("lib.rs"), include_str!("mailbox_api.rs")];
+        let sources = [
+            include_str!("lib.rs"),
+            include_str!("mailbox_api.rs"),
+            include_str!("mcp_access.rs"),
+        ];
         let blocks = sources
             .iter()
             .flat_map(|source| source.split("#[tauri::command]").skip(1))
@@ -1303,7 +1307,7 @@ mod tests {
                 .expect("Tauri command has a body");
             let name = command_name(block);
             let has_diagnostics = block.contains("diagnostics::command");
-            if signature.contains("CommandResult<") {
+            if signature.contains("CommandResult<") || signature.contains("Result<") {
                 assert!(
                     has_diagnostics,
                     "fallible Tauri command is not observed: {name}"
@@ -1316,8 +1320,8 @@ mod tests {
             instrumented += usize::from(has_diagnostics);
         }
 
-        assert_eq!(blocks.len(), 94, "update the command coverage contract");
-        assert_eq!(instrumented, 92, "update the command coverage contract");
+        assert_eq!(blocks.len(), 97, "update the command coverage contract");
+        assert_eq!(instrumented, 95, "update the command coverage contract");
         assert!(
             instrumented * 100 > blocks.len() * 95,
             "diagnostic command coverage must remain above 95%"

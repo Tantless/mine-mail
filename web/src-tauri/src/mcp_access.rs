@@ -366,7 +366,9 @@ pub(crate) struct PairClientRequest {
 pub(crate) fn list_mcp_clients(
     runtime: TauriState<'_, crate::mcp::McpRuntime>,
 ) -> Result<Vec<ClientDto>, String> {
-    runtime.access.list()
+    diagnostics::command("list_mcp_clients", Fields::default(), || {
+        runtime.access.list()
+    })
 }
 
 #[tauri::command]
@@ -515,6 +517,94 @@ mod tests {
             source_root: None,
             download_root: None,
         }
+    }
+
+    #[tokio::test]
+    async fn streamable_http_preserves_authenticated_identity_through_tool_dispatch() {
+        use rmcp::{
+            ServerHandler,
+            model::{
+                CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock,
+                ServerCapabilities, ServerInfo,
+            },
+            transport::streamable_http_server::{
+                StreamableHttpServerConfig, StreamableHttpService,
+                session::local::LocalSessionManager,
+            },
+        };
+        #[derive(Clone)]
+        struct Probe;
+        impl ServerHandler for Probe {
+            fn get_info(&self) -> ServerInfo {
+                ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
+            }
+            async fn call_tool(
+                &self,
+                _: CallToolRequestParams,
+                context: rmcp::service::RequestContext<rmcp::RoleServer>,
+            ) -> Result<CallToolResponse, rmcp::ErrorData> {
+                let id = client_from_context(&context)
+                    .map_err(|error| rmcp::ErrorData::invalid_request(error, None))?;
+                Ok(CallToolResult::success(vec![ContentBlock::text(id)]).into())
+            }
+        }
+        let token = "a".repeat(64);
+        let registry = Arc::new(AccessRegistry {
+            clients: Mutex::new(Some(vec![grant("synthetic-client", &token)])),
+            ..Default::default()
+        });
+        let service: StreamableHttpService<Probe, LocalSessionManager> = StreamableHttpService::new(
+            || Ok(Probe),
+            Default::default(),
+            StreamableHttpServerConfig::default().with_sse_keep_alive(None),
+        );
+        let router = axum::Router::new().nest_service("/mcp", service).layer(
+            axum::middleware::from_fn_with_state(registry, authenticate_request),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let post = || {
+            client
+                .post(&endpoint)
+                .bearer_auth(&token)
+                .header("Accept", "application/json, text/event-stream")
+        };
+        let initialized = post().json(&json!({"jsonrpc":"2.0", "id":1, "method":"initialize", "params":{
+            "protocolVersion":"2025-03-26", "capabilities":{}, "clientInfo":{"name":"synthetic-test", "version":"1"}
+        }})).send().await.unwrap();
+        assert!(initialized.status().is_success());
+        let session = initialized
+            .headers()
+            .get("mcp-session-id")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let notified = post()
+            .header("mcp-session-id", &session)
+            .json(&json!({"jsonrpc":"2.0", "method":"notifications/initialized"}))
+            .send()
+            .await
+            .unwrap();
+        assert!(notified.status().is_success());
+        let called = post()
+            .header("mcp-session-id", &session)
+            .json(&json!({"jsonrpc":"2.0", "id":2,
+            "method":"tools/call", "params":{"name":"probe", "arguments":{}}}))
+            .send()
+            .await
+            .unwrap();
+        assert!(called.status().is_success());
+        assert!(called.text().await.unwrap().contains("synthetic-client"));
+        server.abort();
     }
 
     #[test]
